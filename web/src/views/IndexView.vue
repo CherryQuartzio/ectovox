@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue';
-import { apiJson, type IndexSettings } from '@/lib/api';
+import { onMounted, ref, watch } from 'vue';
+import { apiJson, type IndexedDocumentRow, type IndexSettings } from '@/lib/api';
 
 const form = ref<IndexSettings>({
   chunk_size: 500,
@@ -9,20 +9,51 @@ const form = ref<IndexSettings>({
   hybrid_search: true,
   refresh_minutes: 60,
 });
+const docs = ref<IndexedDocumentRow[]>([]);
 const filterText = ref('');
 const status = ref('');
+const statusKind = ref<'info' | 'error'>('info');
+
+async function loadDocs(): Promise<void> {
+  const qs = filterText.value.trim() ? `?q=${encodeURIComponent(filterText.value.trim())}` : '';
+  docs.value = await apiJson<IndexedDocumentRow[]>(`/admin/api/index/documents${qs}`).catch(() => []);
+}
 
 async function load(): Promise<void> {
   form.value = await apiJson<IndexSettings>('/admin/api/settings/index');
+  await loadDocs();
 }
 
 async function save(): Promise<void> {
-  form.value = await apiJson<IndexSettings>('/admin/api/settings/index', {
-    method: 'PUT',
-    body: JSON.stringify(form.value),
-  });
-  status.value = 'Saved indexing parameters.';
+  try {
+    form.value = await apiJson<IndexSettings>('/admin/api/settings/index', {
+      method: 'PUT',
+      body: JSON.stringify(form.value),
+    });
+    statusKind.value = 'info';
+    status.value = 'Saved indexing parameters.';
+  } catch (err) {
+    statusKind.value = 'error';
+    status.value = err instanceof Error ? err.message : 'Failed to save indexing parameters.';
+  }
 }
+
+async function rebuild(): Promise<void> {
+  try {
+    await apiJson<void>('/admin/api/index/rebuild', { method: 'POST' });
+    statusKind.value = 'info';
+    status.value = 'Queued immediate index rebuild.';
+  } catch (err) {
+    statusKind.value = 'error';
+    status.value = err instanceof Error ? err.message : 'Failed to trigger rebuild.';
+  }
+}
+
+let timer: number | undefined;
+watch(filterText, () => {
+  window.clearTimeout(timer);
+  timer = window.setTimeout(() => void loadDocs(), 200);
+});
 
 onMounted(() => {
   void load();
@@ -31,12 +62,14 @@ onMounted(() => {
 
 <template>
   <div style="display: flex; flex-direction: column; gap: 1.25rem;">
-    <div v-if="status" class="pt-banner" aria-live="polite">{{ status }}</div>
+    <div v-if="status" class="pt-banner" :class="{ 'is-error': statusKind === 'error' }" aria-live="polite">
+      {{ status }}
+    </div>
 
     <div class="pt-card">
       <div class="pr-card-head">
         <h2 class="pr-card-title">Chunking, Retrieval &amp; Refresh</h2>
-        <button type="button" class="pt-btn" @click="status = 'Rebuild action will connect in Phase 3.'">
+        <button type="button" class="pt-btn" @click="rebuild">
           <i class="fa-solid fa-rotate" aria-hidden="true" />
           Rebuild Now
         </button>
@@ -72,7 +105,7 @@ onMounted(() => {
 
     <div class="pt-card">
       <div class="pr-card-head">
-        <h3 class="pr-card-title" style="font-size: 0.98rem;">Indexed Documents Preview</h3>
+        <h3 class="pr-card-title" style="font-size: 0.98rem;">Indexed Documents</h3>
         <input
           v-model="filterText"
           class="pt-input pt-input-compact"
@@ -81,7 +114,32 @@ onMounted(() => {
           aria-label="Filter indexed documents"
         />
       </div>
-      <p class="pr-card-desc">No documents indexed yet. Documents will appear here after the Phase 3 indexer runs.</p>
+
+      <div v-if="docs.length" class="pr-table-wrap">
+        <table class="pr-table">
+          <thead>
+            <tr>
+              <th scope="col">Title</th>
+              <th scope="col">Tags</th>
+              <th scope="col">Chunks</th>
+              <th scope="col" style="text-align: right;">Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="d in docs" :key="d.id">
+              <td>{{ d.title }}</td>
+              <td>
+                <code v-for="tag in d.tags" :key="tag" style="margin-right: 0.25rem;">{{ tag }}</code>
+              </td>
+              <td class="font-mono-code">{{ d.chunk_count }}</td>
+              <td style="text-align: right;">
+                <span class="pr-badge is-ok">{{ d.status }}</span>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p v-else class="pr-card-desc">No documents indexed yet. Configure a source and click <strong>Rebuild Now</strong>.</p>
     </div>
   </div>
 </template>
