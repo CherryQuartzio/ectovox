@@ -3,6 +3,7 @@ mod app;
 mod config;
 mod crypto;
 mod error;
+mod sources;
 mod ui;
 
 use std::net::SocketAddr;
