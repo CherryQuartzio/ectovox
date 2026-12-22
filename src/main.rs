@@ -4,6 +4,7 @@ mod auth;
 mod config;
 mod crypto;
 mod error;
+mod llm;
 mod rag;
 mod sources;
 mod state;
@@ -41,6 +42,7 @@ async fn main() {
     }
 
     let state = AppState::new(db, secrets, data_dir).expect("failed to initialize app state");
+    rag::scheduler::spawn_periodic_loop(state.clone());
 
     let bind_addr: SocketAddr = std::env::var("ECTOVOX_BIND")
         .unwrap_or_else(|_| "0.0.0.0:8000".to_string())
@@ -54,10 +56,13 @@ async fn main() {
 
     tracing::info!(%bind_addr, db = %db_path.display(), "ectovox listening");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .expect("server exited with error");
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .expect("server exited with error");
 }
 
 async fn shutdown_signal() {
