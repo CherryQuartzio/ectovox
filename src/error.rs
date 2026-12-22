@@ -18,9 +18,6 @@ pub enum AppError {
     #[error("not found: {0}")]
     NotFound(String),
 
-    #[error("conflict: {0}")]
-    Conflict(String),
-
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -31,7 +28,6 @@ impl IntoResponse for AppError {
             AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
             AppError::Unauthorized => StatusCode::UNAUTHORIZED,
             AppError::NotFound(_) => StatusCode::NOT_FOUND,
-            AppError::Conflict(_) => StatusCode::CONFLICT,
             AppError::Internal(msg) => {
                 tracing::error!(error = %msg, "internal server error");
                 StatusCode::INTERNAL_SERVER_ERROR

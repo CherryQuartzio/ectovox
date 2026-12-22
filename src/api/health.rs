@@ -1,5 +1,8 @@
-use axum::{Json, Router, routing::get};
+use axum::{Json, Router, extract::State, routing::get};
 use serde::Serialize;
+
+use crate::rag::store::get_index_stats;
+use crate::state::AppState;
 
 #[derive(Debug, Serialize)]
 pub struct HealthResponse {
@@ -15,7 +18,7 @@ pub struct ReadyResponse {
     pub chunks: usize,
 }
 
-pub fn router() -> Router {
+pub fn router() -> Router<AppState> {
     Router::new()
         .route("/health", get(health))
         .route("/ready", get(ready))
@@ -29,10 +32,11 @@ async fn health() -> Json<HealthResponse> {
     })
 }
 
-async fn ready() -> Json<ReadyResponse> {
+async fn ready(State(state): State<AppState>) -> Json<ReadyResponse> {
+    let stats = get_index_stats(&state.db).ok();
     Json(ReadyResponse {
-        ready: false,
-        documents: 0,
-        chunks: 0,
+        ready: stats.as_ref().is_some_and(|s| s.ready),
+        documents: stats.as_ref().map(|s| s.documents).unwrap_or(0),
+        chunks: stats.as_ref().map(|s| s.chunks).unwrap_or(0),
     })
 }

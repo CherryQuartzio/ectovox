@@ -1,5 +1,10 @@
+pub mod local;
 pub mod remote;
 
+use std::path::Path;
+use std::sync::Arc;
+
+use crate::config::models::EmbeddingSettings;
 use crate::error::AppError;
 
 /// Unified embedding interface covering `fastembed`, custom `hf-hub`/`ort` ONNX,
@@ -9,6 +14,119 @@ pub trait Embedder: Send + Sync {
     fn embed_query(&self, text: &str) -> Result<Vec<f32>, AppError>;
     #[allow(dead_code)]
     fn dim(&self) -> usize;
+}
+
+/// Async-friendly embedding wrapper delegating to either a local CPU model
+/// (executed inside `tokio::task::spawn_blocking`) or a remote `/v1/embeddings` API.
+#[derive(Clone)]
+pub enum ActiveEmbedder {
+    Local(Arc<dyn Embedder>),
+    Remote {
+        client: reqwest::Client,
+        base_url: String,
+        api_key: String,
+        model: String,
+        query_prompt: String,
+        document_prompt: String,
+        truncate_dim: usize,
+    },
+}
+
+impl ActiveEmbedder {
+    pub fn build(
+        settings: &EmbeddingSettings,
+        hf_token: &str,
+        api_key: &str,
+        cache_dir: &Path,
+        http: reqwest::Client,
+    ) -> Result<Self, AppError> {
+        if settings.backend == "remote" {
+            return Ok(Self::Remote {
+                client: http,
+                base_url: settings.remote_base_url.clone(),
+                api_key: api_key.to_string(),
+                model: settings.model_id.clone(),
+                query_prompt: settings.query_prompt.clone(),
+                document_prompt: settings.document_prompt.clone(),
+                truncate_dim: settings.truncate_dim,
+            });
+        }
+        let local_model = local::LocalEmbedder::load(settings, hf_token, cache_dir)?;
+        Ok(Self::Local(Arc::new(local_model)))
+    }
+
+    pub async fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, AppError> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        match self {
+            Self::Local(model) => {
+                let model = Arc::clone(model);
+                let owned = texts.to_vec();
+                tokio::task::spawn_blocking(move || model.embed_documents(&owned))
+                    .await
+                    .map_err(|e| AppError::Internal(format!("embedding task panicked: {e}")))?
+            }
+            Self::Remote {
+                client,
+                base_url,
+                api_key,
+                model,
+                document_prompt,
+                truncate_dim,
+                ..
+            } => {
+                let prefixed: Vec<String> = texts
+                    .iter()
+                    .map(|t| format!("{document_prompt}{t}"))
+                    .collect();
+                remote::fetch_remote_embeddings(
+                    client,
+                    base_url,
+                    api_key,
+                    model,
+                    &prefixed,
+                    *truncate_dim,
+                )
+                .await
+            }
+        }
+    }
+
+    pub async fn embed_query(&self, text: &str) -> Result<Vec<f32>, AppError> {
+        match self {
+            Self::Local(model) => {
+                let model = Arc::clone(model);
+                let owned = text.to_string();
+                tokio::task::spawn_blocking(move || model.embed_query(&owned))
+                    .await
+                    .map_err(|e| AppError::Internal(format!("embedding task panicked: {e}")))?
+            }
+            Self::Remote {
+                client,
+                base_url,
+                api_key,
+                model,
+                query_prompt,
+                truncate_dim,
+                ..
+            } => {
+                let prefixed = vec![format!("{query_prompt}{text}")];
+                let mut res = remote::fetch_remote_embeddings(
+                    client,
+                    base_url,
+                    api_key,
+                    model,
+                    &prefixed,
+                    *truncate_dim,
+                )
+                .await?;
+                res.pop().ok_or_else(|| {
+                    AppError::Internal("remote embedder returned empty output".into())
+                })
+            }
+        }
+    }
 }
 
 /// Optional Matryoshka truncation followed by L2 normalization for cosine similarity.

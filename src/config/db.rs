@@ -75,7 +75,14 @@ fn register_sqlite_vec() {
         // SAFETY: `sqlite3_vec_init` is the documented entry point exposed by `sqlite-vec`
         // and matches SQLite's auto-extension C function signature.
         unsafe {
-            sqlite3_auto_extension(Some(std::mem::transmute(sqlite3_vec_init as *const ())));
+            type SqliteExtInit = unsafe extern "C" fn(
+                *mut rusqlite::ffi::sqlite3,
+                *mut *mut std::ffi::c_char,
+                *const rusqlite::ffi::sqlite3_api_routines,
+            ) -> i32;
+            sqlite3_auto_extension(Some(std::mem::transmute::<*const (), SqliteExtInit>(
+                sqlite3_vec_init as *const (),
+            )));
         }
     });
 }

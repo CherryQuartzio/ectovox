@@ -3,11 +3,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
+use tokio::sync::RwLock;
 
 use crate::config::db::Database;
 use crate::config::repo::RuntimeConfig;
 use crate::crypto::SecretBox;
 use crate::error::AppError;
+use crate::rag::embeddings::ActiveEmbedder;
+use crate::rag::scheduler::RefreshCoordinator;
 
 /// Shared server state passed to all axum handlers.
 #[derive(Clone)]
@@ -16,8 +19,9 @@ pub struct AppState {
     pub secrets: SecretBox,
     pub config: Arc<ArcSwap<RuntimeConfig>>,
     pub http: reqwest::Client,
-    #[allow(dead_code)]
     pub data_dir: PathBuf,
+    pub embedder: Arc<RwLock<Option<ActiveEmbedder>>>,
+    pub refresh: RefreshCoordinator,
 }
 
 impl AppState {
@@ -35,6 +39,8 @@ impl AppState {
             config: Arc::new(ArcSwap::from_pointee(initial)),
             http,
             data_dir,
+            embedder: Arc::new(RwLock::new(None)),
+            refresh: RefreshCoordinator::default(),
         })
     }
 
@@ -46,5 +52,13 @@ impl AppState {
 
     pub fn current_config(&self) -> Arc<RuntimeConfig> {
         self.config.load_full()
+    }
+
+    pub async fn get_embedder(&self) -> Option<ActiveEmbedder> {
+        self.embedder.read().await.clone()
+    }
+
+    pub async fn set_embedder(&self, next: Option<ActiveEmbedder>) {
+        *self.embedder.write().await = next;
     }
 }

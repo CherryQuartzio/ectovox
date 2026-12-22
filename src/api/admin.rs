@@ -1,12 +1,14 @@
 use axum::{
     Json, Router,
-    extract::{Path, State},
-    http::StatusCode,
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode},
     routing::{get, post, put},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::RngExt;
+use rusqlite::params;
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use crate::auth::routes::RequireAdmin;
@@ -18,16 +20,21 @@ use crate::config::repo::{
     KEY_ACCESS, KEY_ASSISTANT, KEY_EMBEDDING, KEY_INDEX, ModelRecord, SECRET_EMBEDDING_API_KEY,
     SECRET_EMBEDDING_HF_TOKEN, SECRET_WEBHOOK_REFRESH, SourceRecord, UpsertModelInput,
     UpsertSourceInput, delete_model, delete_source, get_source_with_secret, has_stored_secret,
-    list_models, list_sources, load_setting, save_secret, save_setting, upsert_model,
+    list_models, list_sources, load_secret, load_setting, save_secret, save_setting, upsert_model,
     upsert_source,
 };
 use crate::error::AppError;
+use crate::rag::store::get_index_stats;
 use crate::sources;
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/chat/models", get(public_models))
+        .route("/admin/refresh", post(webhook_refresh))
+        .route("/admin/api/index/stats", get(index_stats))
+        .route("/admin/api/index/documents", get(index_documents))
+        .route("/admin/api/index/rebuild", post(index_rebuild))
         .route(
             "/admin/api/settings/assistant",
             get(get_assistant).put(put_assistant),
@@ -174,6 +181,8 @@ async fn put_embedding(
         save_secret(&state.db, &state.secrets, SECRET_EMBEDDING_API_KEY, &key)?;
     }
     state.reload_config()?;
+    // Drop cached embedder so the next query/rebuild loads the newly selected model.
+    state.set_embedder(None).await;
     get_embedding(_admin, State(state)).await
 }
 
@@ -471,4 +480,146 @@ async fn remove_model(
     } else {
         Err(AppError::NotFound(format!("model {id}")))
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct WebhookQuery {
+    secret: Option<String>,
+}
+
+async fn webhook_refresh(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<WebhookQuery>,
+) -> Result<StatusCode, AppError> {
+    let expected = load_secret(&state.db, &state.secrets, SECRET_WEBHOOK_REFRESH)?;
+    if expected.is_empty() {
+        return Err(AppError::Unauthorized);
+    }
+
+    let provided = headers
+        .get("X-Refresh-Secret")
+        .and_then(|v| v.to_str().ok())
+        .map(String::from)
+        .or(query.secret)
+        .unwrap_or_default();
+
+    if provided.as_bytes().ct_eq(expected.as_bytes()).unwrap_u8() != 1 {
+        return Err(AppError::Unauthorized);
+    }
+
+    state.refresh.spawn_refresh(state.clone());
+    Ok(StatusCode::ACCEPTED)
+}
+
+#[derive(Debug, Serialize)]
+struct IndexStatsApiResponse {
+    ready: bool,
+    running: bool,
+    documents: usize,
+    chunks: usize,
+    excluded: usize,
+    db_size_bytes: u64,
+    last_sync_at: Option<String>,
+    tokens_today: u64,
+}
+
+async fn index_stats(
+    _admin: RequireAdmin,
+    State(state): State<AppState>,
+) -> Result<Json<IndexStatsApiResponse>, AppError> {
+    let stats = get_index_stats(&state.db)?;
+    let running = state.refresh.is_running().await;
+    let db_size_bytes = std::fs::metadata(state.data_dir.join("ectovox.db"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let last_sync_at: Option<String> = state.db.with_conn(|conn| {
+        conn.query_row("SELECT max(last_sync_at) FROM sources", [], |r| r.get(0))
+            .map_err(|e| AppError::Internal(e.to_string()))
+    })?;
+    let tokens_today = crate::llm::budget::tokens_used_today(&state.db).unwrap_or(0);
+
+    Ok(Json(IndexStatsApiResponse {
+        ready: stats.ready,
+        running,
+        documents: stats.documents,
+        chunks: stats.chunks,
+        excluded: stats.excluded,
+        db_size_bytes,
+        last_sync_at,
+        tokens_today,
+    }))
+}
+
+#[derive(Debug, Serialize)]
+struct IndexedDocumentItem {
+    id: String,
+    source_id: String,
+    title: String,
+    url: String,
+    tags: Vec<String>,
+    status: String,
+    chunk_count: usize,
+    updated_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct DocumentQuery {
+    q: Option<String>,
+}
+
+async fn index_documents(
+    _admin: RequireAdmin,
+    State(state): State<AppState>,
+    Query(query): Query<DocumentQuery>,
+) -> Result<Json<Vec<IndexedDocumentItem>>, AppError> {
+    let filter = query.q.unwrap_or_default().trim().to_ascii_lowercase();
+    let rows = state.db.with_conn(|conn| {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, source_id, title, url, tags_json, status, chunk_count, updated_at
+                 FROM documents ORDER BY updated_at DESC LIMIT 500",
+            )
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let iter = stmt
+            .query_map(params![], |r| {
+                let tags_json: String = r.get(4)?;
+                let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+                Ok(IndexedDocumentItem {
+                    id: r.get(0)?,
+                    source_id: r.get(1)?,
+                    title: r.get(2)?,
+                    url: r.get(3)?,
+                    tags,
+                    status: r.get(5)?,
+                    chunk_count: r.get::<_, i64>(6)? as usize,
+                    updated_at: r.get(7)?,
+                })
+            })
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        iter.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| AppError::Internal(e.to_string()))
+    })?;
+
+    if filter.is_empty() {
+        return Ok(Json(rows));
+    }
+    Ok(Json(
+        rows.into_iter()
+            .filter(|d| {
+                d.title.to_ascii_lowercase().contains(&filter)
+                    || d.tags
+                        .iter()
+                        .any(|t| t.to_ascii_lowercase().contains(&filter))
+            })
+            .collect(),
+    ))
+}
+
+async fn index_rebuild(
+    _admin: RequireAdmin,
+    State(state): State<AppState>,
+) -> Result<StatusCode, AppError> {
+    state.refresh.spawn_refresh(state.clone());
+    Ok(StatusCode::ACCEPTED)
 }

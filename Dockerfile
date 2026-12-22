@@ -19,7 +19,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src/ ./src/
 COPY --from=web-builder /src/web/dist ./web/dist
-RUN cargo build --release --locked
+RUN cargo build --release --locked --no-default-features --features ort-bundled
 
 # --- Stage 3: Minimal runtime ---
 FROM debian:bookworm-slim AS runtime
@@ -40,6 +40,6 @@ USER ectovox
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-    CMD ["/bin/sh", "-c", "exec 3<>/dev/tcp/127.0.0.1/8000 && printf 'GET /health HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3 && grep -q '200 OK' <&3"]
+    CMD ["/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8000 && printf 'GET /health HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3 && grep -q '200 OK' <&3"]
 
 ENTRYPOINT ["/usr/local/bin/ectovox"]
