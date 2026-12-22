@@ -30,6 +30,7 @@ axum-extra = { version = "0.12", features = ["cookie"] }
 arc-swap = "1.9"
 time = "0.3"
 reqwest = { version = "0.13", features = ["json", "query"] }
+text-splitter = "0.33"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

@@ -4,6 +4,7 @@ mod auth;
 mod config;
 mod crypto;
 mod error;
+mod rag;
 mod sources;
 mod state;
 mod ui;
