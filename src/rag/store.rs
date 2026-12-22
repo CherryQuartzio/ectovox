@@ -349,7 +349,12 @@ pub fn search_hybrid_checked(
     const RRF_K: f64 = 60.0;
 
     db.with_read_conn(|conn| {
-        let has_vec: bool = conn
+        // Hold a single WAL read snapshot across fingerprint check, vector query, and FTS5.
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+
+        let has_vec: bool = tx
             .query_row(
                 "SELECT count(*) > 0 FROM sqlite_master WHERE name = 'chunks_vec'",
                 [],
@@ -360,7 +365,7 @@ pub fn search_hybrid_checked(
         let fp_matches = match expected_fingerprint {
             None => true,
             Some(fp) => {
-                let stored: Option<String> = conn
+                let stored: Option<String> = tx
                     .query_row(
                         "SELECT value_json FROM settings WHERE key = ?1",
                         params![KEY_INDEX_META],
@@ -379,31 +384,33 @@ pub fn search_hybrid_checked(
         let mut used_vec = false;
 
         if has_vec && fp_matches && !query_vec.is_empty() {
-            used_vec = true;
             let qbytes = vec_to_le_bytes(query_vec);
-            let mut stmt = conn
-                .prepare(
-                    "SELECT c.chunk_id
-                     FROM chunks_vec v
-                     JOIN chunks c ON c.rowid = v.rowid
-                     WHERE v.embedding MATCH ?1 AND k = ?2
-                     ORDER BY v.distance",
-                )
-                .map_err(|e| AppError::Internal(e.to_string()))?;
-            let ids = stmt
-                .query_map(params![qbytes, candidate_k as i64], |r| {
-                    r.get::<_, String>(0)
-                })
-                .map_err(|e| AppError::Internal(e.to_string()))?;
-            for (rank, id_res) in ids.enumerate() {
-                match id_res {
-                    Ok(cid) => {
-                        *scores.entry(cid).or_insert(0.0) += 1.0 / (RRF_K + rank as f64 + 1.0);
+            if let Ok(mut stmt) = tx.prepare(
+                "SELECT c.chunk_id
+                 FROM chunks_vec v
+                 JOIN chunks c ON c.rowid = v.rowid
+                 WHERE v.embedding MATCH ?1 AND k = ?2
+                 ORDER BY v.distance",
+            ) && let Ok(ids) = stmt.query_map(params![qbytes, candidate_k as i64], |r| {
+                r.get::<_, String>(0)
+            }) {
+                let mut ok_any = false;
+                let mut had_err = false;
+                for (rank, id_res) in ids.enumerate() {
+                    match id_res {
+                        Ok(cid) => {
+                            ok_any = true;
+                            *scores.entry(cid).or_insert(0.0) += 1.0 / (RRF_K + rank as f64 + 1.0);
+                        }
+                        Err(err) => {
+                            had_err = true;
+                            tracing::warn!(error = %err, "vector search row error");
+                            break;
+                        }
                     }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "vector search row error");
-                        break;
-                    }
+                }
+                if ok_any && !had_err {
+                    used_vec = true;
                 }
             }
         }
@@ -418,7 +425,7 @@ pub fn search_hybrid_checked(
                 .join(" OR ");
 
             if !safe_query.is_empty()
-                && let Ok(mut stmt) = conn.prepare(
+                && let Ok(mut stmt) = tx.prepare(
                     "SELECT chunk_id FROM chunks_fts WHERE chunks_fts MATCH ?1 ORDER BY bm25(chunks_fts) LIMIT ?2",
                 )
                 && let Ok(ids) = stmt.query_map(params![safe_query, candidate_k as i64], |r| {
@@ -439,7 +446,7 @@ pub fn search_hybrid_checked(
 
         let mut hits = Vec::with_capacity(ranked.len());
         for (cid, score) in ranked {
-            let row = conn.query_row(
+            let row = tx.query_row(
                 "SELECT text, metadata_json FROM chunks WHERE chunk_id = ?1",
                 params![cid],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),

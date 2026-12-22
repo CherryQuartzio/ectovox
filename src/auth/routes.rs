@@ -95,11 +95,24 @@ async fn login(
             .into_response());
     }
 
-    // Move owned permit inside spawn_blocking so client disconnect cannot free it mid-Argon2id.
-    let permit = Arc::clone(&state.auth_semaphore)
-        .acquire_owned()
-        .await
-        .map_err(|_| AppError::Internal("auth semaphore closed".into()))?;
+    // Bound the Argon2id queue immediately so bursts cannot stall legitimate admin logins.
+    let Ok(permit) = Arc::clone(&state.auth_semaphore).try_acquire_owned() else {
+        return Ok((
+            StatusCode::TOO_MANY_REQUESTS,
+            [("Retry-After", "2".to_string())],
+            Json(json!({ "error": "Login service is busy. Please try again in a moment." })),
+        )
+            .into_response());
+    };
+    // Re-check failure limit after acquiring the slot so concurrent bursts cannot bypass it.
+    if let Err(retry_after) = state.login_limiter.check_failures(client_ip, 5, 15) {
+        return Ok((
+            StatusCode::TOO_MANY_REQUESTS,
+            [("Retry-After", retry_after.to_string())],
+            Json(json!({ "error": "Too many failed login attempts. Please wait and try again." })),
+        )
+            .into_response());
+    }
     let db = state.db.clone();
     let candidate = body.password;
     let valid = tokio::task::spawn_blocking(move || {

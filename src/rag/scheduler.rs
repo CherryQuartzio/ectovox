@@ -17,7 +17,7 @@ use crate::net::allowed_quartz_root;
 use crate::rag::{
     chunker::chunk_documents,
     embeddings::{ActiveEmbedder, embedder_runtime_key, embedding_fingerprint},
-    store::{IndexStats, replace_index_partial},
+    store::{IndexStats, get_index_stats, replace_index_partial},
 };
 use crate::sources;
 use crate::state::AppState;
@@ -119,10 +119,12 @@ fn record_rebuild_error(state: &AppState, err: Option<String>) {
 ///   decrypt, the reset is aborted so no existing data is wiped during an outage.
 /// - If embedding settings changed mid-rebuild (generation bumped), the stale result is discarded.
 pub async fn rebuild_index(state: &AppState) -> Result<IndexStats, AppError> {
-    let cfg = state.current_config();
+    // Read generation BEFORE config so a concurrent save cannot pair old URL with new key undetected.
     let generation = state.current_embedder_generation();
+    let cfg = state.current_config();
     let target_fp = embedding_fingerprint(&cfg.embedding);
     let stored_meta: IndexMeta = load_setting(&state.db, KEY_INDEX_META).unwrap_or_default();
+    let existing_chunks = get_index_stats(&state.db).map(|s| s.chunks).unwrap_or(0);
     let full_vec_reset = stored_meta.embedding_fingerprint != target_fp;
 
     let (enabled_sources, decrypt_errors) =
@@ -166,14 +168,15 @@ pub async fn rebuild_index(state: &AppState) -> Result<IndexStats, AppError> {
         }
     }
 
-    // Never wipe existing data when a full reset is requested during a partial or total outage.
-    if full_vec_reset && failed_count > 0 {
+    // Never wipe *existing* data when a full reset is requested during a partial or total outage.
+    // On an empty fresh index, proceed with the healthy sources so first boot still works.
+    if full_vec_reset && failed_count > 0 && existing_chunks > 0 {
         let msg = format!(
             "aborted embedding index reset because {failed_count} enabled source(s) failed to sync; preserved previous index"
         );
         return Err(AppError::BadRequest(msg));
     }
-    if succeeded_ids.is_empty() && !enabled_sources.is_empty() {
+    if succeeded_ids.is_empty() && failed_count > 0 {
         return Err(AppError::BadRequest(
             "all enabled sources failed to sync; preserved existing index".into(),
         ));
@@ -188,7 +191,8 @@ pub async fn rebuild_index(state: &AppState) -> Result<IndexStats, AppError> {
     .await
     .map_err(|e| AppError::Internal(format!("chunking task panicked: {e}")))?;
 
-    let (embedder, loaded_fp, runtime_key) = load_target_embedder_locked(state, &cfg).await?;
+    let (embedder, loaded_fp, runtime_key) =
+        load_target_embedder_locked(state, &cfg, generation).await?;
     let vectors = if chunks.is_empty() {
         Vec::new()
     } else {
@@ -260,10 +264,12 @@ pub async fn rebuild_index(state: &AppState) -> Result<IndexStats, AppError> {
     Ok(stats)
 }
 
-/// Build an embedder for a specific `RuntimeConfig` snapshot under the shared single-flight lock.
+/// Build an embedder for a specific `RuntimeConfig` snapshot under the shared single-flight lock,
+/// caching it before releasing the lock so concurrent chat queries never load a duplicate copy.
 async fn load_target_embedder_locked(
     state: &AppState,
     cfg: &RuntimeConfig,
+    generation: u64,
 ) -> Result<(ActiveEmbedder, String, String), AppError> {
     let fp = embedding_fingerprint(&cfg.embedding);
     let hf_token = load_secret(&state.db, &state.secrets, SECRET_EMBEDDING_HF_TOKEN)?;
@@ -294,6 +300,14 @@ async fn load_target_embedder_locked(
     })
     .await
     .map_err(|e| AppError::Internal(format!("embedder load panicked: {e}")))??;
+
+    // Safe to publish before commit because `search_hybrid_checked` enforces fingerprint match
+    // inside a single WAL read snapshot.
+    if state.current_embedder_generation() == generation {
+        state
+            .set_embedder(Some((fp.clone(), runtime_key.clone(), embedder.clone())))
+            .await;
+    }
 
     Ok((embedder, fp, runtime_key))
 }
@@ -337,12 +351,9 @@ pub async fn try_get_ready_embedder(state: &AppState) -> Option<(ActiveEmbedder,
         tokio::spawn(async move {
             let generation = st.current_embedder_generation();
             let snap = st.current_config();
-            match load_target_embedder_locked(&st, &snap).await {
-                Ok((embedder, fp, key)) => {
+            match load_target_embedder_locked(&st, &snap, generation).await {
+                Ok(_) => {
                     *st.embedder_last_failure.lock().await = None;
-                    if st.current_embedder_generation() == generation {
-                        st.set_embedder(Some((fp, key, embedder))).await;
-                    }
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "background embedder warm-up failed");

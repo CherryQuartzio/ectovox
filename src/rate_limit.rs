@@ -27,7 +27,30 @@ pub fn parse_ip_or_cidr(raw: &str) -> Option<(IpAddr, u8)> {
     }
 }
 
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    }
+}
+
+fn parse_forwarded_ip(raw: &str) -> Option<IpAddr> {
+    let trimmed = raw.trim();
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Some(normalize_ip(ip));
+    }
+    if let Ok(sock) = trimmed.parse::<std::net::SocketAddr>() {
+        return Some(normalize_ip(sock.ip()));
+    }
+    None
+}
+
 fn ip_matches_cidr(ip: IpAddr, net: IpAddr, prefix: u8) -> bool {
+    let ip = normalize_ip(ip);
+    let net = normalize_ip(net);
     match (ip, net) {
         (IpAddr::V4(a), IpAddr::V4(b)) => {
             if prefix == 0 {
@@ -56,33 +79,38 @@ fn is_trusted_proxy(ip: IpAddr, trusted_proxies: &[String]) -> bool {
 /// Extract the client IP while only trusting forwarded headers from explicitly
 /// configured reverse proxies (`trusted_proxies`).
 ///
-/// Walks combined `X-Forwarded-For` values from **right to left**, skipping trusted proxies,
-/// so client-supplied leftmost spoofed entries are never trusted (e.g. nginx `$proxy_add_x_forwarded_for`).
+/// Walks combined `X-Forwarded-For` values from **right to left**, skipping trusted proxies
+/// and stopping at the first unparseable token so spoofed leftmost entries are never exposed.
 pub fn resolve_client_ip(
     peer_ip: Option<IpAddr>,
     headers: &HeaderMap,
     trusted_proxies: &[String],
 ) -> IpAddr {
     let fallback = IpAddr::from([127, 0, 0, 1]);
-    let peer = peer_ip.unwrap_or(fallback);
+    let peer = normalize_ip(peer_ip.unwrap_or(fallback));
 
     if trusted_proxies.is_empty() || !is_trusted_proxy(peer, trusted_proxies) {
         return peer;
     }
 
-    let mut chain: Vec<IpAddr> = Vec::new();
+    let mut raw_entries: Vec<&str> = Vec::new();
     for header_val in headers.get_all("x-forwarded-for") {
         if let Ok(text) = header_val.to_str() {
             for part in text.split(',') {
-                if let Ok(ip) = part.trim().parse::<IpAddr>() {
-                    chain.push(ip);
+                let t = part.trim();
+                if !t.is_empty() {
+                    raw_entries.push(t);
                 }
             }
         }
     }
 
-    if !chain.is_empty() {
-        for ip in chain.into_iter().rev() {
+    if !raw_entries.is_empty() {
+        for raw in raw_entries.into_iter().rev() {
+            let Some(ip) = parse_forwarded_ip(raw) else {
+                // Stop immediately on malformed entries instead of falling through to attacker input.
+                return peer;
+            };
             if !is_trusted_proxy(ip, trusted_proxies) {
                 return ip;
             }
@@ -91,7 +119,7 @@ pub fn resolve_client_ip(
     }
 
     if let Some(real_ip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok())
-        && let Ok(ip) = real_ip.trim().parse::<IpAddr>()
+        && let Some(ip) = parse_forwarded_ip(real_ip)
     {
         return ip;
     }

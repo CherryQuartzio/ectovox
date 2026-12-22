@@ -358,6 +358,11 @@ async fn update_source(
     Path(id): Path<String>,
     Json(body): Json<SourcePayload>,
 ) -> Result<Json<SourceRecord>, AppError> {
+    if body.name.trim().is_empty() || body.location.trim().is_empty() {
+        return Err(AppError::BadRequest(
+            "name and location are required".into(),
+        ));
+    }
     let existing = get_source_meta(&state.db, &id)?
         .ok_or_else(|| AppError::NotFound(format!("source {id}")))?;
 
@@ -550,6 +555,11 @@ async fn update_model(
     Path(id): Path<String>,
     Json(body): Json<ModelPayload>,
 ) -> Result<Json<ModelRecord>, AppError> {
+    if body.display_name.trim().is_empty() || body.model_id.trim().is_empty() {
+        return Err(AppError::BadRequest(
+            "display_name and model_id are required".into(),
+        ));
+    }
     if body.provider == LlmProvider::Anthropic && body.supports_reasoning_effort {
         return Err(AppError::BadRequest(
             "reasoning_effort is only supported for OpenAI-compatible reasoning models".into(),
@@ -707,7 +717,7 @@ async fn index_documents(
     Query(query): Query<DocumentQuery>,
 ) -> Result<Json<Vec<IndexedDocumentItem>>, AppError> {
     let raw_filter = query.q.unwrap_or_default().trim().to_lowercase();
-    let rows = state.db.with_conn(|conn| {
+    let rows = state.db.with_read_conn(|conn| {
         if raw_filter.is_empty() {
             let mut stmt = conn
                 .prepare(

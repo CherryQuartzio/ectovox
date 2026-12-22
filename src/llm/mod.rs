@@ -104,8 +104,9 @@ pub fn build_completion_request(
 
     let is_reasoning_active =
         supports_reasoning_effort && enable_reasoning && !reasoning_effort.trim().is_empty();
-    // Some OpenAI reasoning models reject `temperature` when `reasoning_effort` is enabled.
-    if !is_reasoning_active && let Some(t) = temperature {
+    // Omit `temperature` whenever a model is flagged as a reasoning model so models that reason
+    // by default never reject the request with HTTP 400 (even when reasoning_effort is blank/off).
+    if !supports_reasoning_effort && let Some(t) = temperature {
         req.temperature = Some(t);
     }
     if let Some(m) = max_tokens {

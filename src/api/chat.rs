@@ -64,7 +64,14 @@ impl UsageGuard {
         if !self.recorded {
             self.recorded = true;
             let total = self.base_tokens + self.generated_tokens.load(Ordering::Relaxed);
-            let _ = add_tokens_today(&self.db, total);
+            let db = self.db.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    let _ = add_tokens_today(&db, total);
+                });
+            } else {
+                let _ = add_tokens_today(&db, total);
+            }
         }
     }
 }
@@ -247,12 +254,21 @@ async fn chat(
 
     let latest = user_messages.last().cloned().unwrap_or_default();
 
-    // Non-blocking embedder lookup: falls back to FTS5 while a cold model warms up in background.
+    // Non-blocking embedder lookup with a 5s query timeout: falls back to FTS5 if cold or hung.
     let (qvec, expected_fp) = match try_get_ready_embedder(&state).await {
-        Some((embedder, fp)) => match embedder.embed_query(&latest).await {
-            Ok(v) => (v, Some(fp)),
-            Err(err) => {
+        Some((embedder, fp)) => match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            embedder.embed_query(&latest),
+        )
+        .await
+        {
+            Ok(Ok(v)) => (v, Some(fp)),
+            Ok(Err(err)) => {
                 tracing::warn!(error = %err, "query embedding failed; using FTS5 only");
+                (Vec::new(), None)
+            }
+            Err(_) => {
+                tracing::warn!("query embedding timed out after 5s; using FTS5 only");
                 (Vec::new(), None)
             }
         },

@@ -89,13 +89,25 @@ pub async fn is_message_allowed(state: &AppState, user_messages: &[String]) -> b
         cfg.assistant.site_name, cfg.assistant.author_name
     );
     let history = vec![("user".to_string(), latest.clone())];
-    // Never inject `reasoning_effort` into the classifier call.
-    let req = build_completion_request(&sys, &history, Some(0.0), Some(8), "", false, false);
+    // Never inject `reasoning_effort` into the classifier call, and omit `temperature` if flagged.
+    let req = build_completion_request(
+        &sys,
+        &history,
+        Some(0.0),
+        Some(8),
+        "",
+        model.meta.supports_reasoning_effort,
+        false,
+    );
     let est_in = estimate_tokens(&sys) + estimate_tokens(latest);
 
     match tokio::time::timeout(CLASSIFIER_TIMEOUT, complete_text(&model, req)).await {
         Ok(Ok(reply)) => {
-            let _ = add_tokens_today(&state.db, est_in + estimate_tokens(&reply));
+            let used = est_in + estimate_tokens(&reply);
+            let db = state.db.clone();
+            tokio::task::spawn_blocking(move || {
+                let _ = add_tokens_today(&db, used);
+            });
             set_classifier_error(state, None);
             !reply.trim().to_ascii_uppercase().starts_with("NO")
         }
@@ -114,7 +126,10 @@ pub async fn is_message_allowed(state: &AppState, user_messages: &[String]) -> b
 
 fn set_classifier_error(state: &AppState, err: Option<String>) {
     let val = err.unwrap_or_default();
-    let _ = save_setting(&state.db, KEY_CLASSIFIER_ERROR, &val);
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        let _ = save_setting(&db, KEY_CLASSIFIER_ERROR, &val);
+    });
 }
 
 #[cfg(test)]

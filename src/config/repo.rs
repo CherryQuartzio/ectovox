@@ -86,7 +86,7 @@ pub fn load_setting<T: DeserializeOwned + Default>(
     db: &Database,
     key: &str,
 ) -> Result<T, AppError> {
-    let raw: Option<String> = db.with_conn(|conn| {
+    let raw: Option<String> = db.with_read_conn(|conn| {
         conn.query_row(
             "SELECT value_json FROM settings WHERE key = ?1",
             params![key],
@@ -138,7 +138,7 @@ pub fn save_secret(
 }
 
 pub fn load_secret(db: &Database, secrets: &SecretBox, key: &str) -> Result<String, AppError> {
-    let enc: Option<String> = db.with_conn(|conn| {
+    let enc: Option<String> = db.with_read_conn(|conn| {
         conn.query_row(
             "SELECT value_enc FROM secrets WHERE key = ?1",
             params![key],
@@ -154,7 +154,7 @@ pub fn load_secret(db: &Database, secrets: &SecretBox, key: &str) -> Result<Stri
 }
 
 pub fn has_stored_secret(db: &Database, key: &str) -> Result<bool, AppError> {
-    let enc: Option<String> = db.with_conn(|conn| {
+    let enc: Option<String> = db.with_read_conn(|conn| {
         conn.query_row(
             "SELECT value_enc FROM secrets WHERE key = ?1",
             params![key],
@@ -167,7 +167,7 @@ pub fn has_stored_secret(db: &Database, key: &str) -> Result<bool, AppError> {
 }
 
 pub fn list_sources(db: &Database) -> Result<Vec<SourceRecord>, AppError> {
-    db.with_conn(|conn| {
+    db.with_read_conn(|conn| {
         let mut stmt = conn
             .prepare(
                 "SELECT id, name, kind, enabled, location, fetch_mode, api_key_enc,
@@ -213,7 +213,7 @@ pub fn get_source_with_secret(
     secrets: &SecretBox,
     id: &str,
 ) -> Result<Option<SourceWithSecret>, AppError> {
-    let row = db.with_conn(|conn| {
+    let row = db.with_read_conn(|conn| {
         conn.query_row(
             "SELECT id, name, kind, enabled, location, fetch_mode, api_key_enc,
                     tag_mode, tags_json, skip_index_pages, ignore_encrypted,
@@ -366,7 +366,7 @@ pub fn upsert_source(
 }
 
 pub fn list_models(db: &Database) -> Result<Vec<ModelRecord>, AppError> {
-    db.with_conn(|conn| {
+    db.with_read_conn(|conn| {
         let mut stmt = conn
             .prepare(
                 "SELECT id, display_name, model_id, provider, base_url, api_key_enc,
@@ -405,7 +405,7 @@ pub fn get_model_with_secret(
     secrets: &SecretBox,
     id: &str,
 ) -> Result<Option<ModelWithSecret>, AppError> {
-    let row = db.with_conn(|conn| {
+    let row = db.with_read_conn(|conn| {
         conn.query_row(
             "SELECT id, display_name, model_id, provider, base_url, api_key_enc,
                     context_limit, reasoning_effort, enabled, is_default, sort_order,

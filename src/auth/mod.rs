@@ -86,7 +86,7 @@ pub fn bootstrap_admin_password(db: &Database, initial_password: &str) -> Result
 }
 
 pub fn verify_admin_password(db: &Database, candidate: &str) -> Result<bool, AppError> {
-    let stored: Option<String> = db.with_conn(|conn| {
+    let stored: Option<String> = db.with_read_conn(|conn| {
         let res = conn.query_row(
             "SELECT password_hash FROM admin_auth WHERE id = 1",
             [],
@@ -162,7 +162,7 @@ pub fn validate_session(db: &Database, token: &str) -> Result<bool, AppError> {
         return Ok(false);
     }
     let token_hash = hash_session_token(token);
-    let row: Option<String> = db.with_conn(|conn| {
+    let row: Option<String> = db.with_read_conn(|conn| {
         let res = conn.query_row(
             "SELECT expires_at FROM sessions WHERE token_hash = ?1",
             params![token_hash],

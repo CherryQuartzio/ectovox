@@ -16,7 +16,7 @@ pub fn estimate_tokens(text: &str) -> u64 {
 
 pub fn tokens_used_today(db: &Database) -> Result<u64, AppError> {
     let day = today_key();
-    let count: Option<i64> = db.with_conn(|conn| {
+    let count: Option<i64> = db.with_read_conn(|conn| {
         conn.query_row(
             "SELECT tokens FROM usage_daily WHERE day = ?1",
             params![day],
