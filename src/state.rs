@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 
@@ -14,6 +15,7 @@ pub struct AppState {
     pub db: Database,
     pub secrets: SecretBox,
     pub config: Arc<ArcSwap<RuntimeConfig>>,
+    pub http: reqwest::Client,
     #[allow(dead_code)]
     pub data_dir: PathBuf,
 }
@@ -21,10 +23,17 @@ pub struct AppState {
 impl AppState {
     pub fn new(db: Database, secrets: SecretBox, data_dir: PathBuf) -> Result<Self, AppError> {
         let initial = RuntimeConfig::load(&db)?;
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .user_agent(concat!("ectovox/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| AppError::Internal(format!("failed to build http client: {e}")))?;
+
         Ok(Self {
             db,
             secrets,
             config: Arc::new(ArcSwap::from_pointee(initial)),
+            http,
             data_dir,
         })
     }

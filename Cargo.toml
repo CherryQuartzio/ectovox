@@ -29,6 +29,7 @@ sha2 = "0.11"
 axum-extra = { version = "0.12", features = ["cookie"] }
 arc-swap = "1.9"
 time = "0.3"
+reqwest = { version = "0.13", features = ["json", "query"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

@@ -17,10 +17,12 @@ use crate::config::models::{
 use crate::config::repo::{
     KEY_ACCESS, KEY_ASSISTANT, KEY_EMBEDDING, KEY_INDEX, ModelRecord, SECRET_EMBEDDING_API_KEY,
     SECRET_EMBEDDING_HF_TOKEN, SECRET_WEBHOOK_REFRESH, SourceRecord, UpsertModelInput,
-    UpsertSourceInput, delete_model, delete_source, has_stored_secret, list_models, list_sources,
-    load_setting, save_secret, save_setting, upsert_model, upsert_source,
+    UpsertSourceInput, delete_model, delete_source, get_source_with_secret, has_stored_secret,
+    list_models, list_sources, load_setting, save_secret, save_setting, upsert_model,
+    upsert_source,
 };
 use crate::error::AppError;
+use crate::sources;
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
@@ -48,6 +50,7 @@ pub fn router() -> Router<AppState> {
             "/admin/api/sources/{id}",
             put(update_source).delete(remove_source),
         )
+        .route("/admin/api/sources/{id}/test", post(test_source))
         .route("/admin/api/models", get(get_models).post(create_model))
         .route(
             "/admin/api/models/{id}",
@@ -322,6 +325,31 @@ async fn remove_source(
     } else {
         Err(AppError::NotFound(format!("source {id}")))
     }
+}
+
+#[derive(Debug, Serialize)]
+pub struct SourceTestResponse {
+    pub ok: bool,
+    pub indexed: usize,
+    pub excluded: usize,
+}
+
+async fn test_source(
+    _admin: RequireAdmin,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<SourceTestResponse>, AppError> {
+    let source = get_source_with_secret(&state.db, &state.secrets, &id)?
+        .ok_or_else(|| AppError::NotFound(format!("source {id}")))?;
+    let (docs, excluded) = match source.meta.kind {
+        SourceKind::Ghost => sources::ghost::fetch_ghost(&state.http, &source).await?,
+        SourceKind::Quartz => sources::quartz::fetch_quartz(&state.http, &source).await?,
+    };
+    Ok(Json(SourceTestResponse {
+        ok: true,
+        indexed: docs.len(),
+        excluded,
+    }))
 }
 
 #[derive(Debug, Deserialize)]
