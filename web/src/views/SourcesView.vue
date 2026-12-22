@@ -15,6 +15,7 @@ const FETCH_MODES = [
 ];
 
 const sources = ref<EditableSource[]>([]);
+const loaded = ref(false);
 const status = ref('');
 const statusKind = ref<'info' | 'error'>('info');
 
@@ -24,8 +25,14 @@ function notify(msg: string, kind: 'info' | 'error' = 'info'): void {
 }
 
 async function load(): Promise<void> {
-  const rows = await apiJson<SourceRecord[]>('/admin/api/sources');
-  sources.value = rows.map((r) => ({ ...r, api_key_draft: '' }));
+  try {
+    const rows = await apiJson<SourceRecord[]>('/admin/api/sources');
+    sources.value = rows.map((r) => ({ ...r, api_key_draft: '' }));
+    loaded.value = true;
+  } catch (err) {
+    loaded.value = false;
+    notify(err instanceof Error ? err.message : 'Failed to load sources.', 'error');
+  }
 }
 
 function addDraft(kind: SourceKind): void {
@@ -35,6 +42,7 @@ function addDraft(kind: SourceKind): void {
     kind,
     enabled: true,
     location: '',
+    public_base_url: '',
     fetch_mode: 'http',
     has_api_key: false,
     tag_mode: 'exclude',
@@ -55,6 +63,7 @@ async function saveSource(src: EditableSource): Promise<void> {
     kind: src.kind,
     enabled: src.enabled,
     location: src.location,
+    public_base_url: src.public_base_url,
     fetch_mode: src.fetch_mode,
     api_key: src.api_key_draft !== '' ? src.api_key_draft : undefined,
     tag_mode: src.tag_mode,
@@ -117,7 +126,7 @@ onMounted(() => {
 
 <template>
   <div style="display: flex; flex-direction: column; gap: 1.25rem;">
-    <div v-if="status" class="pt-banner" :class="{ 'is-error': statusKind === 'error' }" aria-live="polite">
+    <div role="status" aria-live="polite" :class="status ? ['pt-banner', statusKind === 'error' ? 'is-error' : ''] : 'sr-only'">
       {{ status }}
     </div>
 
@@ -131,26 +140,34 @@ onMounted(() => {
           <EvSwitch v-model="src.enabled" :label="`Enable ${src.name}`" />
         </div>
 
+        <div v-if="src.last_error" class="pt-banner is-error" style="font-size: 0.82rem;">
+          Last sync error: {{ src.last_error }}
+        </div>
+
         <div v-if="src.kind === 'ghost'" class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
-            <label class="pt-field-label">Ghost API URL</label>
-            <input v-model="src.location" class="pt-input font-mono-code" placeholder="https://example.com" />
+            <label class="pt-field-label" :for="`src-url-${idx}`">Ghost API URL</label>
+            <input :id="`src-url-${idx}`" v-model="src.location" class="pt-input font-mono-code" placeholder="https://example.com" />
           </div>
           <div>
-            <label class="pt-field-label">Content API Key {{ src.has_api_key ? '(saved)' : '' }}</label>
-            <input v-model="src.api_key_draft" type="password" class="pt-input font-mono-code" :placeholder="src.has_api_key ? 'Leave blank to keep' : 'Paste key'" />
+            <label class="pt-field-label" :for="`src-key-${idx}`">Content API Key {{ src.has_api_key ? '(saved)' : '' }}</label>
+            <input :id="`src-key-${idx}`" v-model="src.api_key_draft" type="password" class="pt-input font-mono-code" :placeholder="src.has_api_key ? 'Leave blank to keep' : 'Paste key'" />
           </div>
         </div>
 
         <template v-else>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <span class="pt-field-label">Fetch mode</span>
-              <EvDropdown v-model="src.fetch_mode" :options="FETCH_MODES" label="Quartz fetch mode" />
+              <span :id="`src-mode-lbl-${idx}`" class="pt-field-label">Fetch mode</span>
+              <EvDropdown v-model="src.fetch_mode" :options="FETCH_MODES" :labelled-by="`src-mode-lbl-${idx}`" />
             </div>
             <div>
-              <label class="pt-field-label">Site URL or local path</label>
-              <input v-model="src.location" class="pt-input font-mono-code" placeholder="https://notes.example.com" />
+              <label class="pt-field-label" :for="`src-loc-${idx}`">Site URL or local path</label>
+              <input :id="`src-loc-${idx}`" v-model="src.location" class="pt-input font-mono-code" placeholder="https://notes.example.com" />
+            </div>
+            <div class="sm:col-span-2">
+              <label class="pt-field-label" :for="`src-pub-${idx}`">Public base URL for citations (optional)</label>
+              <input :id="`src-pub-${idx}`" v-model="src.public_base_url" class="pt-input font-mono-code" placeholder="https://notes.example.com" />
             </div>
           </div>
 
@@ -180,10 +197,10 @@ onMounted(() => {
         <p class="pr-card-desc">Combine multiple Ghost blogs and Quartz static sites into one searchable index.</p>
       </div>
       <div style="display: flex; gap: 0.6rem; flex-wrap: wrap;">
-        <button type="button" class="pt-btn" @click="addDraft('ghost')">
+        <button type="button" class="pt-btn" :disabled="!loaded" @click="addDraft('ghost')">
           <i class="fa-solid fa-plus" aria-hidden="true" /> Ghost Source
         </button>
-        <button type="button" class="pt-btn" @click="addDraft('quartz')">
+        <button type="button" class="pt-btn" :disabled="!loaded" @click="addDraft('quartz')">
           <i class="fa-solid fa-plus" aria-hidden="true" /> Quartz Source
         </button>
       </div>

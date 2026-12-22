@@ -15,7 +15,8 @@ const PROVIDERS: Array<{ value: LlmProvider; label: string }> = [
 ];
 
 const models = ref<ModelRecord[]>([]);
-const preview = ref<PublicModelsResponse>({ default: null, models: [] });
+const loaded = ref(false);
+const preview = ref<PublicModelsResponse>({ default: null, models: [], model_details: [] });
 const editing = ref<{
   id: string;
   display_name: string;
@@ -26,6 +27,7 @@ const editing = ref<{
   has_api_key: boolean;
   context_limit: number;
   reasoning_effort: string;
+  supports_reasoning_effort: boolean;
   enabled: boolean;
   is_default: boolean;
   sort_order: number;
@@ -39,12 +41,18 @@ function notify(msg: string, kind: 'info' | 'error' = 'info'): void {
 }
 
 async function load(): Promise<void> {
-  const [list, pub] = await Promise.all([
-    apiJson<ModelRecord[]>('/admin/api/models'),
-    apiJson<PublicModelsResponse>('/chat/models'),
-  ]);
-  models.value = list;
-  preview.value = pub;
+  try {
+    const [list, pub] = await Promise.all([
+      apiJson<ModelRecord[]>('/admin/api/models'),
+      apiJson<PublicModelsResponse>('/chat/models'),
+    ]);
+    models.value = list;
+    preview.value = pub;
+    loaded.value = true;
+  } catch (err) {
+    loaded.value = false;
+    notify(err instanceof Error ? err.message : 'Failed to load models.', 'error');
+  }
 }
 
 function startAdd(): void {
@@ -58,6 +66,7 @@ function startAdd(): void {
     has_api_key: false,
     context_limit: 131072,
     reasoning_effort: '',
+    supports_reasoning_effort: false,
     enabled: true,
     is_default: models.value.length === 0,
     sort_order: models.value.length,
@@ -80,6 +89,7 @@ async function saveModel(): Promise<void> {
     api_key: e.api_key !== '' ? e.api_key : undefined,
     context_limit: e.context_limit,
     reasoning_effort: e.reasoning_effort,
+    supports_reasoning_effort: e.supports_reasoning_effort,
     enabled: e.enabled,
     is_default: e.is_default,
     sort_order: e.sort_order,
@@ -106,9 +116,13 @@ async function saveModel(): Promise<void> {
 
 async function deleteModel(m: ModelRecord): Promise<void> {
   if (!window.confirm(`Delete model "${m.display_name}"?`)) return;
-  await apiJson<void>(`/admin/api/models/${m.id}`, { method: 'DELETE' });
-  await load();
-  notify(`Deleted "${m.display_name}".`);
+  try {
+    await apiJson<void>(`/admin/api/models/${m.id}`, { method: 'DELETE' });
+    await load();
+    notify(`Deleted "${m.display_name}".`);
+  } catch (err) {
+    notify(err instanceof Error ? err.message : 'Failed to delete model.', 'error');
+  }
 }
 
 onMounted(() => {
@@ -118,7 +132,7 @@ onMounted(() => {
 
 <template>
   <div style="display: flex; flex-direction: column; gap: 1.25rem;">
-    <div v-if="status" class="pt-banner" :class="{ 'is-error': statusKind === 'error' }" aria-live="polite">
+    <div role="status" aria-live="polite" :class="status ? ['pt-banner', statusKind === 'error' ? 'is-error' : ''] : 'sr-only'">
       {{ status }}
     </div>
 
@@ -128,7 +142,7 @@ onMounted(() => {
           <h2 class="pr-card-title">Frontend Model Registry</h2>
           <p class="pr-card-desc">Enabled models appear in the chat selector with their Display Name while routing to their own endpoint via <code>rig-core</code>.</p>
         </div>
-        <button type="button" class="pt-btn pt-btn-primary" @click="startAdd">
+        <button type="button" class="pt-btn pt-btn-primary" :disabled="!loaded" @click="startAdd">
           <i class="fa-solid fa-plus" aria-hidden="true" />
           Add Model
         </button>
@@ -138,33 +152,38 @@ onMounted(() => {
         <h3 class="pr-card-title" style="font-size: 0.98rem;">{{ editing.id ? 'Edit model' : 'New model' }}</h3>
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
-            <label class="pt-field-label">Display Name</label>
-            <input v-model="editing.display_name" class="pt-input" placeholder="Llama 3.3 70B" />
+            <label class="pt-field-label" for="mdl-name">Display Name</label>
+            <input id="mdl-name" v-model="editing.display_name" class="pt-input" placeholder="Llama 3.3 70B" />
           </div>
           <div>
-            <label class="pt-field-label">Model ID</label>
-            <input v-model="editing.model_id" class="pt-input font-mono-code" placeholder="llama-3.3-70b-versatile" />
+            <label class="pt-field-label" for="mdl-id">Model ID</label>
+            <input id="mdl-id" v-model="editing.model_id" class="pt-input font-mono-code" placeholder="llama-3.3-70b-versatile" />
           </div>
           <div>
-            <span class="pt-field-label">Provider</span>
-            <EvDropdown v-model="editing.provider" :options="PROVIDERS" label="Provider" />
+            <span id="mdl-prov-lbl" class="pt-field-label">Provider</span>
+            <EvDropdown v-model="editing.provider" :options="PROVIDERS" labelled-by="mdl-prov-lbl" />
           </div>
           <div>
-            <label class="pt-field-label">Base URL (OpenAI-compat)</label>
-            <input v-model="editing.base_url" class="pt-input font-mono-code" placeholder="https://api.groq.com/openai/v1" />
+            <label class="pt-field-label" for="mdl-url">Base URL (OpenAI-compat)</label>
+            <input id="mdl-url" v-model="editing.base_url" class="pt-input font-mono-code" placeholder="https://api.groq.com/openai/v1" />
           </div>
           <div>
-            <label class="pt-field-label">API Key {{ editing.has_api_key ? '(saved)' : '' }}</label>
-            <input v-model="editing.api_key" type="password" class="pt-input font-mono-code" :placeholder="editing.has_api_key ? 'Leave blank to keep' : 'Paste key'" />
+            <label class="pt-field-label" for="mdl-key">API Key {{ editing.has_api_key ? '(saved)' : '' }}</label>
+            <input id="mdl-key" v-model="editing.api_key" type="password" class="pt-input font-mono-code" :placeholder="editing.has_api_key ? 'Leave blank to keep' : 'Paste key'" />
           </div>
           <div>
-            <label class="pt-field-label">Context Limit (tokens)</label>
-            <input v-model.number="editing.context_limit" type="number" class="pt-input font-mono-code" />
+            <label class="pt-field-label" for="mdl-ctx">Context Limit (tokens)</label>
+            <input id="mdl-ctx" v-model.number="editing.context_limit" type="number" min="512" class="pt-input font-mono-code" />
+          </div>
+          <div>
+            <label class="pt-field-label" for="mdl-eff">Reasoning effort (optional)</label>
+            <input id="mdl-eff" v-model="editing.reasoning_effort" class="pt-input font-mono-code" placeholder="low / medium / high" />
           </div>
         </div>
         <div style="display: flex; align-items: center; gap: 1.5rem; flex-wrap: wrap;">
           <label class="ev-check"><EvSwitch v-model="editing.enabled" label="Enabled" /> Enabled</label>
           <label class="ev-check"><EvSwitch v-model="editing.is_default" label="Default model" /> Set as default</label>
+          <label class="ev-check"><EvSwitch v-model="editing.supports_reasoning_effort" label="Supports reasoning_effort parameter" /> Supports <code>reasoning_effort</code></label>
         </div>
         <div style="display: flex; gap: 0.5rem; justify-content: flex-end;">
           <button type="button" class="pt-btn" @click="editing = null">Cancel</button>

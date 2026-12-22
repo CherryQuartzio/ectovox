@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue';
+import { ref, useId } from 'vue';
 import type { TagFilterMode } from '@/lib/api';
 
 const props = defineProps<{
@@ -14,6 +14,7 @@ const emit = defineEmits<{
 }>();
 
 const draft = ref('');
+const inputId = `ev-tag-input-${useId()}`;
 
 function addTag(): void {
   const val = draft.value.trim();
@@ -36,13 +37,13 @@ function removeTag(tag: string): void {
   <div style="display: flex; flex-direction: column; gap: 0.65rem;">
     <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; flex-wrap: wrap;">
       <span class="pt-field-label" style="margin: 0;">Tag filter mode</span>
-      <div class="pt-tablist" role="tablist" aria-label="Tag filter mode">
+      <div class="pt-tablist" role="radiogroup" aria-label="Tag filter mode">
         <button
           type="button"
           class="pt-tab-btn"
           :class="{ 'is-active': props.mode === 'exclude' }"
-          role="tab"
-          :aria-selected="props.mode === 'exclude'"
+          role="radio"
+          :aria-checked="props.mode === 'exclude'"
           @click="emit('update:mode', 'exclude')"
         >
           Exclude tags
@@ -51,8 +52,8 @@ function removeTag(tag: string): void {
           type="button"
           class="pt-tab-btn"
           :class="{ 'is-active': props.mode === 'include' }"
-          role="tab"
-          :aria-selected="props.mode === 'include'"
+          role="radio"
+          :aria-checked="props.mode === 'include'"
           @click="emit('update:mode', 'include')"
         >
           Include only
@@ -77,7 +78,9 @@ function removeTag(tag: string): void {
     </div>
 
     <div style="display: flex; gap: 0.5rem;">
+      <label class="sr-only" :for="inputId">Add hidden tag rule</label>
       <input
+        :id="inputId"
         v-model="draft"
         class="pt-input font-mono-code"
         :placeholder="props.placeholder || 'Add hidden tag (e.g. #no-ai)'"

@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue';
-import { apiJson } from '@/lib/api';
+import { onMounted, onUnmounted, ref } from 'vue';
+import { apiJson, setUnauthorizedHandler } from '@/lib/api';
 import AdminLayout from '@/layouts/AdminLayout.vue';
 import LoginView from '@/views/LoginView.vue';
 
@@ -29,7 +29,14 @@ async function signOut(): Promise<void> {
 }
 
 onMounted(() => {
+  setUnauthorizedHandler(() => {
+    authenticated.value = false;
+  });
   void checkSession();
+});
+
+onUnmounted(() => {
+  setUnauthorizedHandler(null);
 });
 </script>
 

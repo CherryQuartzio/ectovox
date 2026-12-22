@@ -14,28 +14,46 @@ const form = ref<AssistantSettings>({
   enable_reasoning: true,
 });
 const models = ref<ModelRecord[]>([]);
+const loaded = ref(false);
 const status = ref('');
+const statusKind = ref<'info' | 'error'>('info');
 
 const modelOptions = computed(() => [
   { value: '', label: 'None (heuristics only)' },
   ...models.value.map((m) => ({ value: m.id, label: m.display_name })),
 ]);
 
+function notify(msg: string, kind: 'info' | 'error' = 'info'): void {
+  status.value = msg;
+  statusKind.value = kind;
+}
+
 async function load(): Promise<void> {
-  const [cfg, list] = await Promise.all([
-    apiJson<AssistantSettings>('/admin/api/settings/assistant'),
-    apiJson<ModelRecord[]>('/admin/api/models'),
-  ]);
-  form.value = cfg;
-  models.value = list;
+  try {
+    const [cfg, list] = await Promise.all([
+      apiJson<AssistantSettings>('/admin/api/settings/assistant'),
+      apiJson<ModelRecord[]>('/admin/api/models'),
+    ]);
+    form.value = cfg;
+    models.value = list;
+    loaded.value = true;
+  } catch (err) {
+    loaded.value = false;
+    notify(err instanceof Error ? err.message : 'Failed to load assistant settings.', 'error');
+  }
 }
 
 async function save(): Promise<void> {
-  form.value = await apiJson<AssistantSettings>('/admin/api/settings/assistant', {
-    method: 'PUT',
-    body: JSON.stringify(form.value),
-  });
-  status.value = 'Saved assistant & guardrail settings.';
+  if (!loaded.value) return;
+  try {
+    form.value = await apiJson<AssistantSettings>('/admin/api/settings/assistant', {
+      method: 'PUT',
+      body: JSON.stringify(form.value),
+    });
+    notify('Saved assistant & guardrail settings.');
+  } catch (err) {
+    notify(err instanceof Error ? err.message : 'Failed to save settings.', 'error');
+  }
 }
 
 onMounted(() => {
@@ -45,7 +63,9 @@ onMounted(() => {
 
 <template>
   <div style="display: flex; flex-direction: column; gap: 1.25rem;">
-    <div v-if="status" class="pt-banner" aria-live="polite">{{ status }}</div>
+    <div role="status" aria-live="polite" :class="status ? ['pt-banner', statusKind === 'error' ? 'is-error' : ''] : 'sr-only'">
+      {{ status }}
+    </div>
 
     <div class="pr-grid">
       <article class="pt-card pr-card">
@@ -75,20 +95,20 @@ onMounted(() => {
           <h2 class="pr-card-title">Hybrid Guardrails</h2>
           <EvSwitch v-model="form.guardrails_enabled" label="Enable hybrid guardrails" />
         </div>
-        <p class="pr-card-desc">Fast heuristic filter runs first, followed by an optional classifier model before retrieval.</p>
+        <p class="pr-card-desc">Fast heuristic filter runs across all user messages first, followed by an optional classifier model before retrieval.</p>
         <div>
-          <span class="pt-field-label">Classifier model (from registry)</span>
-          <EvDropdown v-model="form.guardrail_model_id" :options="modelOptions" label="Classifier model" />
+          <span id="as-cls-label" class="pt-field-label">Classifier model (from registry)</span>
+          <EvDropdown v-model="form.guardrail_model_id" :options="modelOptions" labelled-by="as-cls-label" />
         </div>
         <div style="display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding-top: 0.8rem; border-top: 1px solid var(--ev-accent-border);">
           <div>
             <div style="font-size: 0.9rem; font-weight: 600; color: var(--ev-contrast);">Enable reasoning / thinking</div>
-            <div style="font-size: 0.8rem; color: var(--ev-contrast-2);">Passes <code>reasoning_effort</code> on supported models.</div>
+            <div style="font-size: 0.8rem; color: var(--ev-contrast-2);">Passes <code>reasoning_effort</code> only for models marked as supporting it.</div>
           </div>
           <EvSwitch v-model="form.enable_reasoning" label="Enable reasoning" />
         </div>
         <div class="pr-actions" style="justify-content: flex-end;">
-          <button type="button" class="pt-btn pt-btn-primary" @click="save">Save Changes</button>
+          <button type="button" class="pt-btn pt-btn-primary" :disabled="!loaded" @click="save">Save Changes</button>
         </div>
       </article>
     </div>

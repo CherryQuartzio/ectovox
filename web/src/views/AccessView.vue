@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue';
 import { apiJson, type AccessSettings } from '@/lib/api';
+import EvSwitch from '@/components/EvSwitch.vue';
 
 const form = ref<AccessSettings>({
   rate_limit_per_min: 10,
@@ -10,8 +11,12 @@ const form = ref<AccessSettings>({
   max_message_chars: 4000,
   allowed_origins: [],
   session_ttl_days: 7,
+  allow_private_urls: false,
+  trusted_proxies: [],
 });
+const loaded = ref(false);
 const originsText = ref('');
+const proxiesText = ref('');
 const rotatedSecret = ref('');
 const currentPassword = ref('');
 const newPassword = ref('');
@@ -24,15 +29,27 @@ function notify(msg: string, kind: 'info' | 'error' = 'info'): void {
 }
 
 async function load(): Promise<void> {
-  const res = await apiJson<AccessSettings>('/admin/api/settings/access');
-  form.value = res;
-  originsText.value = (res.allowed_origins || []).join('\n');
+  try {
+    const res = await apiJson<AccessSettings>('/admin/api/settings/access');
+    form.value = res;
+    originsText.value = (res.allowed_origins || []).join('\n');
+    proxiesText.value = (res.trusted_proxies || []).join('\n');
+    loaded.value = true;
+  } catch (err) {
+    loaded.value = false;
+    notify(err instanceof Error ? err.message : 'Failed to load access settings.', 'error');
+  }
 }
 
 async function saveAccess(): Promise<void> {
+  if (!loaded.value) return;
   const payload = {
     ...form.value,
     allowed_origins: originsText.value
+      .split('\n')
+      .map((s) => s.trim())
+      .filter(Boolean),
+    trusted_proxies: proxiesText.value
       .split('\n')
       .map((s) => s.trim())
       .filter(Boolean),
@@ -85,7 +102,7 @@ onMounted(() => {
 
 <template>
   <div style="display: flex; flex-direction: column; gap: 1.25rem;">
-    <div v-if="status" class="pt-banner" :class="{ 'is-error': statusKind === 'error' }" aria-live="polite">
+    <div role="status" aria-live="polite" :class="status ? ['pt-banner', statusKind === 'error' ? 'is-error' : ''] : 'sr-only'">
       {{ status }}
     </div>
 
@@ -95,19 +112,23 @@ onMounted(() => {
         <div class="grid grid-cols-2 gap-3">
           <div>
             <label class="pt-field-label" for="ac-min">Rate limit / min</label>
-            <input id="ac-min" v-model.number="form.rate_limit_per_min" type="number" class="pt-input font-mono-code" />
+            <input id="ac-min" v-model.number="form.rate_limit_per_min" type="number" min="1" class="pt-input font-mono-code" />
           </div>
           <div>
             <label class="pt-field-label" for="ac-day">Rate limit / day</label>
-            <input id="ac-day" v-model.number="form.rate_limit_per_day" type="number" class="pt-input font-mono-code" />
+            <input id="ac-day" v-model.number="form.rate_limit_per_day" type="number" min="0" class="pt-input font-mono-code" />
           </div>
           <div>
             <label class="pt-field-label" for="ac-tok">Daily token budget</label>
-            <input id="ac-tok" v-model.number="form.daily_token_budget" type="number" class="pt-input font-mono-code" />
+            <input id="ac-tok" v-model.number="form.daily_token_budget" type="number" min="0" class="pt-input font-mono-code" />
           </div>
           <div>
             <label class="pt-field-label" for="ac-msg">Max messages / chat</label>
-            <input id="ac-msg" v-model.number="form.max_messages" type="number" class="pt-input font-mono-code" />
+            <input id="ac-msg" v-model.number="form.max_messages" type="number" min="1" class="pt-input font-mono-code" />
+          </div>
+          <div class="col-span-2">
+            <label class="pt-field-label" for="ac-chars">Max characters / message</label>
+            <input id="ac-chars" v-model.number="form.max_message_chars" type="number" min="100" class="pt-input font-mono-code" />
           </div>
         </div>
         <div>
@@ -115,9 +136,21 @@ onMounted(() => {
           <textarea id="ac-cors" v-model="originsText" class="pt-textarea font-mono-code" style="font-size: 0.82rem; min-height: 76px;" placeholder="https://example.com" />
         </div>
         <div>
-          <span class="pt-field-label">Webhook refresh secret (<code>POST /admin/refresh</code>)</span>
+          <label class="pt-field-label" for="ac-proxies">Trusted reverse proxy IPs (one per line)</label>
+          <textarea id="ac-proxies" v-model="proxiesText" class="pt-textarea font-mono-code" style="font-size: 0.82rem; min-height: 60px;" placeholder="172.17.0.1" />
+        </div>
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 1rem;">
+          <div>
+            <div style="font-size: 0.88rem; font-weight: 600; color: var(--ev-contrast);">Allow private/local outbound URLs</div>
+            <div style="font-size: 0.78rem; color: var(--ev-contrast-2);">Enable for LAN Ollama, vLLM, or internal Ghost services.</div>
+          </div>
+          <EvSwitch v-model="form.allow_private_urls" label="Allow private/local outbound URLs" />
+        </div>
+        <div>
+          <label class="pt-field-label" for="ac-webhook">Webhook refresh secret (<code>POST /admin/refresh</code>)</label>
           <div style="display: flex; gap: 0.5rem; align-items: center;">
             <input
+              id="ac-webhook"
               :value="rotatedSecret || (form.has_webhook_secret ? 'Saved (encrypted)' : 'Not generated yet')"
               readonly
               class="pt-input font-mono-code"
@@ -126,7 +159,7 @@ onMounted(() => {
           </div>
         </div>
         <div class="pr-actions" style="justify-content: flex-end;">
-          <button type="button" class="pt-btn pt-btn-primary" @click="saveAccess">Save Controls</button>
+          <button type="button" class="pt-btn pt-btn-primary" :disabled="!loaded" @click="saveAccess">Save Controls</button>
         </div>
       </article>
 
@@ -143,10 +176,10 @@ onMounted(() => {
         </div>
         <div>
           <label class="pt-field-label" for="pw-ttl">Session lifetime (days)</label>
-          <input id="pw-ttl" v-model.number="form.session_ttl_days" type="number" class="pt-input font-mono-code" />
+          <input id="pw-ttl" v-model.number="form.session_ttl_days" type="number" min="1" max="365" class="pt-input font-mono-code" />
         </div>
         <div class="pr-actions" style="justify-content: flex-end;">
-          <button type="button" class="pt-btn pt-btn-primary" @click="changePassword">Update Password</button>
+          <button type="button" class="pt-btn pt-btn-primary" :disabled="!loaded" @click="changePassword">Update Password</button>
         </div>
       </article>
     </div>

@@ -13,7 +13,6 @@ const PRESETS = [
 const POOLING = [
   { value: 'mean', label: 'Mean pooling' },
   { value: 'cls', label: 'CLS token' },
-  { value: 'last', label: 'Last token (decoder models)' },
 ];
 
 const form = ref<EmbeddingSettings>({
@@ -27,27 +26,52 @@ const form = ref<EmbeddingSettings>({
   document_prompt: 'title: none | text: ',
   cpu_threads: 4,
 });
+const loaded = ref(false);
 const hfToken = ref('');
 const apiKey = ref('');
 const status = ref('');
+const statusKind = ref<'info' | 'error'>('info');
+
+function notify(msg: string, kind: 'info' | 'error' = 'info'): void {
+  status.value = msg;
+  statusKind.value = kind;
+}
+
+function selectBackend(next: 'preset' | 'hf_onnx' | 'remote'): void {
+  form.value.backend = next;
+  if (next === 'preset' && !PRESETS.some((p) => p.value === form.value.model_id)) {
+    form.value.model_id = PRESETS[0].value;
+  }
+}
 
 async function load(): Promise<void> {
-  form.value = await apiJson<EmbeddingSettings>('/admin/api/settings/embedding');
+  try {
+    form.value = await apiJson<EmbeddingSettings>('/admin/api/settings/embedding');
+    loaded.value = true;
+  } catch (err) {
+    loaded.value = false;
+    notify(err instanceof Error ? err.message : 'Failed to load embedding settings.', 'error');
+  }
 }
 
 async function save(): Promise<void> {
+  if (!loaded.value) return;
   const payload = {
     ...form.value,
     hf_token: hfToken.value !== '' ? hfToken.value : undefined,
     api_key: apiKey.value !== '' ? apiKey.value : undefined,
   };
-  form.value = await apiJson<EmbeddingSettings>('/admin/api/settings/embedding', {
-    method: 'PUT',
-    body: JSON.stringify(payload),
-  });
-  hfToken.value = '';
-  apiKey.value = '';
-  status.value = 'Saved embedding settings.';
+  try {
+    form.value = await apiJson<EmbeddingSettings>('/admin/api/settings/embedding', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+    hfToken.value = '';
+    apiKey.value = '';
+    notify('Saved embedding settings and queued a background index rebuild.');
+  } catch (err) {
+    notify(err instanceof Error ? err.message : 'Failed to save embedding settings.', 'error');
+  }
 }
 
 onMounted(() => {
@@ -57,30 +81,32 @@ onMounted(() => {
 
 <template>
   <div style="display: flex; flex-direction: column; gap: 1.25rem;">
-    <div v-if="status" class="pt-banner" aria-live="polite">{{ status }}</div>
+    <div role="status" aria-live="polite" :class="status ? ['pt-banner', statusKind === 'error' ? 'is-error' : ''] : 'sr-only'">
+      {{ status }}
+    </div>
 
     <div class="pt-banner is-warning">
-      <strong>Re-index required on change:</strong> Switching the embedding model or dimension invalidates existing vectors in <code>sqlite-vec</code>. Ectovox downloads the new model into <code>/data/models</code> and builds a fresh index before swapping live traffic.
+      <strong>Automatic rebuild on save:</strong> Changing the embedding model or dimension queues a background rebuild into <code>sqlite-vec</code>. Ectovox keeps serving the previous index (falling back to FTS5 keyword search if needed) until the new vectors commit.
     </div>
 
     <div class="pt-card">
       <div>
         <span class="pt-field-label">Embedding backend</span>
-        <div class="pt-tablist" role="tablist" aria-label="Embedding backend">
-          <button type="button" class="pt-tab-btn" :class="{ 'is-active': form.backend === 'preset' }" @click="form.backend = 'preset'">Preset (fastembed)</button>
-          <button type="button" class="pt-tab-btn" :class="{ 'is-active': form.backend === 'hf_onnx' }" @click="form.backend = 'hf_onnx'">Hugging Face ONNX</button>
-          <button type="button" class="pt-tab-btn" :class="{ 'is-active': form.backend === 'remote' }" @click="form.backend = 'remote'">External API</button>
+        <div class="pt-tablist" role="radiogroup" aria-label="Embedding backend">
+          <button type="button" role="radio" :aria-checked="form.backend === 'preset'" class="pt-tab-btn" :class="{ 'is-active': form.backend === 'preset' }" @click="selectBackend('preset')">Preset (fastembed)</button>
+          <button type="button" role="radio" :aria-checked="form.backend === 'hf_onnx'" class="pt-tab-btn" :class="{ 'is-active': form.backend === 'hf_onnx' }" @click="selectBackend('hf_onnx')">Hugging Face ONNX</button>
+          <button type="button" role="radio" :aria-checked="form.backend === 'remote'" class="pt-tab-btn" :class="{ 'is-active': form.backend === 'remote' }" @click="selectBackend('remote')">External API</button>
         </div>
       </div>
 
       <div v-if="form.backend === 'preset'" class="grid grid-cols-1 md:grid-cols-2 gap-4">
         <div>
-          <span class="pt-field-label">Curated model</span>
-          <EvDropdown v-model="form.model_id" :options="PRESETS" label="Curated embedding model" />
+          <span id="emb-preset-lbl" class="pt-field-label">Curated model</span>
+          <EvDropdown v-model="form.model_id" :options="PRESETS" labelled-by="emb-preset-lbl" />
         </div>
         <div>
           <label class="pt-field-label" for="emb-dim">Matryoshka truncation dim (0 = native)</label>
-          <input id="emb-dim" v-model.number="form.truncate_dim" type="number" class="pt-input font-mono-code" />
+          <input id="emb-dim" v-model.number="form.truncate_dim" type="number" min="0" class="pt-input font-mono-code" />
         </div>
       </div>
 
@@ -98,8 +124,8 @@ onMounted(() => {
           <input id="emb-hf-file" v-model="form.onnx_file" class="pt-input font-mono-code" />
         </div>
         <div>
-          <span class="pt-field-label">Pooling strategy</span>
-          <EvDropdown v-model="form.pooling" :options="POOLING" label="Pooling strategy" />
+          <span id="emb-pool-lbl" class="pt-field-label">Pooling strategy</span>
+          <EvDropdown v-model="form.pooling" :options="POOLING" labelled-by="emb-pool-lbl" />
         </div>
       </div>
 
@@ -118,7 +144,7 @@ onMounted(() => {
         </div>
       </div>
 
-      <div class="grid grid-cols-1 md:grid-cols-2 gap-4" style="padding-top: 0.85rem; border-top: 1px solid var(--ev-accent-border);">
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-4" style="padding-top: 0.85rem; border-top: 1px solid var(--ev-accent-border);">
         <div>
           <label class="pt-field-label" for="emb-q">Query prompt prefix</label>
           <input id="emb-q" v-model="form.query_prompt" class="pt-input font-mono-code" />
@@ -127,11 +153,15 @@ onMounted(() => {
           <label class="pt-field-label" for="emb-d">Document prompt prefix</label>
           <input id="emb-d" v-model="form.document_prompt" class="pt-input font-mono-code" />
         </div>
+        <div>
+          <label class="pt-field-label" for="emb-threads">CPU threads</label>
+          <input id="emb-threads" v-model.number="form.cpu_threads" type="number" min="1" max="64" class="pt-input font-mono-code" />
+        </div>
       </div>
 
       <div style="display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; padding-top: 0.85rem; border-top: 1px solid var(--ev-accent-border);">
-        <span style="font-size: 0.8rem; color: var(--ev-contrast-2);">Cache: <code>/data/models</code> &middot; {{ form.cpu_threads }} CPU threads</span>
-        <button type="button" class="pt-btn pt-btn-primary" @click="save">Save Settings</button>
+        <span style="font-size: 0.8rem; color: var(--ev-contrast-2);">Cache: <code>/data/models</code></span>
+        <button type="button" class="pt-btn pt-btn-primary" :disabled="!loaded" @click="save">Save Settings</button>
       </div>
     </div>
   </div>

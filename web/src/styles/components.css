@@ -399,13 +399,32 @@
     line-height: 1.5;
   }
 
+  .ev-skip-link {
+    position: absolute;
+    left: -9999px;
+    top: 0;
+    z-index: 100;
+    padding: 0.6rem 1rem;
+    background: var(--ev-brand);
+    color: var(--ev-brand-contrast);
+    border-radius: 0 0 var(--ev-radius) 0;
+    font-weight: 600;
+    text-decoration: none;
+  }
+
+  .ev-skip-link:focus {
+    left: 0;
+    outline: 2px solid var(--ev-contrast);
+    outline-offset: 2px;
+  }
+
   .pt-input:focus,
   .pt-input:focus-visible,
   .pt-textarea:focus,
   .pt-textarea:focus-visible {
-    outline: none;
+    outline: 2px solid var(--ev-brand);
+    outline-offset: 1px;
     border-color: var(--ev-brand);
-    box-shadow: none;
   }
 
   /* --- Custom Dropdown (.pt-dropdown / CdDropdown.vue) --- */
@@ -464,9 +483,9 @@
   }
 
   .pt-dropdown-trigger:focus-visible {
-    outline: none;
+    outline: 2px solid var(--ev-brand);
+    outline-offset: 1px;
     border-color: var(--ev-brand);
-    box-shadow: none;
   }
 
   .pt-dropdown-menu {
@@ -532,6 +551,8 @@
 
   .pt-dropdown-option.is-active {
     background: var(--ev-dd-hover-bg);
+    outline: 2px solid var(--ev-brand);
+    outline-offset: -2px;
   }
 
   .pt-dropdown-option.is-selected.is-active {

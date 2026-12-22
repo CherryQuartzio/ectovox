@@ -12,6 +12,12 @@ export class ApiError extends Error {
   }
 }
 
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setUnauthorizedHandler(fn: (() => void) | null): void {
+  unauthorizedHandler = fn;
+}
+
 export async function apiJson<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
   if (init.body && !headers.has('Content-Type')) {
@@ -35,6 +41,9 @@ export async function apiJson<T>(path: string, init: RequestInit = {}): Promise<
     } catch {
       // ignore non-JSON errors
     }
+    if (resp.status === 401 && path !== '/admin/api/login' && path !== '/admin/api/me') {
+      unauthorizedHandler?.();
+    }
     throw new ApiError(message, resp.status);
   }
 
@@ -51,6 +60,7 @@ export interface SourceRecord {
   kind: SourceKind;
   enabled: boolean;
   location: string;
+  public_base_url: string;
   fetch_mode: string;
   has_api_key: boolean;
   tag_mode: TagFilterMode;
@@ -72,6 +82,7 @@ export interface ModelRecord {
   has_api_key: boolean;
   context_limit: number;
   reasoning_effort: string;
+  supports_reasoning_effort: boolean;
   enabled: boolean;
   is_default: boolean;
   sort_order: number;
@@ -117,21 +128,28 @@ export interface AccessSettings {
   max_message_chars: number;
   allowed_origins: string[];
   session_ttl_days: number;
+  allow_private_urls: boolean;
+  trusted_proxies: string[];
   has_webhook_secret?: boolean;
 }
 
 export interface PublicModelsResponse {
   default: string | null;
-  models: Array<{ id: string; display_name: string; context_limit: number }>;
+  models: string[];
+  model_details: Array<{ id: string; display_name: string; context_limit: number }>;
 }
 
 export interface IndexStatsResponse {
   ready: boolean;
+  running?: boolean;
   documents: number;
   chunks: number;
   excluded: number;
   db_size_bytes: number;
   last_sync_at: string | null;
+  tokens_today?: number;
+  last_rebuild_error?: string | null;
+  last_classifier_error?: string | null;
 }
 
 export interface IndexedDocumentRow {

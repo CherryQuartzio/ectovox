@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import AppearancePopover from '@/components/AppearancePopover.vue';
 
@@ -44,10 +44,47 @@ const route = useRoute();
 const allItems = NAV_GROUPS.flatMap((g) => g.items);
 const activeItem = computed(() => allItems.find((i) => i.name === route.name) || allItems[0]);
 
+watch(
+  activeItem,
+  (item) => {
+    document.title = `${item.label} — Ectovox Settings`;
+  },
+  { immediate: true },
+);
+
 const drawerOpen = ref(false);
+const drawerPanelRef = ref<HTMLElement | null>(null);
 const drawerTriggerRef = ref<HTMLButtonElement | null>(null);
 const appearanceOpen = ref(false);
 const appearanceAnchor = ref<HTMLElement | null>(null);
+
+function trapFocus(e: KeyboardEvent, container: HTMLElement | null): void {
+  if (e.key !== 'Tab' || !container) return;
+  const focusable = Array.from(
+    container.querySelectorAll<HTMLElement>(
+      'a[href], button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    ),
+  );
+  if (focusable.length === 0) return;
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  if (e.shiftKey && document.activeElement === first) {
+    e.preventDefault();
+    last.focus();
+  } else if (!e.shiftKey && document.activeElement === last) {
+    e.preventDefault();
+    first.focus();
+  }
+}
+
+watch(drawerOpen, async (open) => {
+  if (open) {
+    await nextTick();
+    drawerPanelRef.value
+      ?.querySelector<HTMLElement>('button, a[href]')
+      ?.focus({ preventScroll: true });
+  }
+});
 
 function toggleAppearance(e: MouseEvent): void {
   const el = e.currentTarget as HTMLElement;
@@ -87,10 +124,12 @@ onUnmounted(() => document.removeEventListener('keydown', onGlobalKeydown));
 </script>
 
 <template>
+  <a href="#main-content" class="ev-skip-link">Skip to content</a>
+
   <!-- Mobile Drawer (<= 820px) -->
-  <div v-if="drawerOpen" role="dialog" aria-modal="true" aria-label="Ectovox Settings navigation">
-    <div class="ev-drawer-backdrop" @click="closeDrawer(false)" />
-    <aside class="ev-drawer-panel">
+  <div v-if="drawerOpen" role="dialog" aria-modal="true" aria-label="Ectovox Settings navigation" @keydown="trapFocus($event, drawerPanelRef)">
+    <div class="ev-drawer-backdrop" @click="closeDrawer(true)" />
+    <aside ref="drawerPanelRef" class="ev-drawer-panel">
       <div style="display:flex;align-items:center;justify-content:space-between;padding:0 0.35rem 0.75rem;border-bottom:1px solid var(--ev-accent-border);">
         <span style="font-size:1.05rem;font-weight:700;color:var(--ev-contrast);">Ectovox Settings</span>
         <button type="button" class="pt-btn pt-btn-xs" aria-label="Close navigation" @click="closeDrawer(true)">
@@ -109,7 +148,7 @@ onUnmounted(() => document.removeEventListener('keydown', onGlobalKeydown));
               class="ev-nav-item"
               :class="{ 'is-active': route.name === item.name }"
               :aria-current="route.name === item.name ? 'page' : undefined"
-              @click="closeDrawer(false)"
+              @click="closeDrawer(true)"
             >
               <i :class="item.icon" aria-hidden="true" />
               {{ item.label }}

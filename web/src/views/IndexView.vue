@@ -10,21 +10,35 @@ const form = ref<IndexSettings>({
   refresh_minutes: 60,
 });
 const docs = ref<IndexedDocumentRow[]>([]);
+const loaded = ref(false);
 const filterText = ref('');
 const status = ref('');
 const statusKind = ref<'info' | 'error'>('info');
 
 async function loadDocs(): Promise<void> {
-  const qs = filterText.value.trim() ? `?q=${encodeURIComponent(filterText.value.trim())}` : '';
-  docs.value = await apiJson<IndexedDocumentRow[]>(`/admin/api/index/documents${qs}`).catch(() => []);
+  try {
+    const qs = filterText.value.trim() ? `?q=${encodeURIComponent(filterText.value.trim())}` : '';
+    docs.value = await apiJson<IndexedDocumentRow[]>(`/admin/api/index/documents${qs}`);
+  } catch (err) {
+    statusKind.value = 'error';
+    status.value = err instanceof Error ? err.message : 'Failed to load indexed documents.';
+  }
 }
 
 async function load(): Promise<void> {
-  form.value = await apiJson<IndexSettings>('/admin/api/settings/index');
-  await loadDocs();
+  try {
+    form.value = await apiJson<IndexSettings>('/admin/api/settings/index');
+    loaded.value = true;
+    await loadDocs();
+  } catch (err) {
+    loaded.value = false;
+    statusKind.value = 'error';
+    status.value = err instanceof Error ? err.message : 'Failed to load indexing settings.';
+  }
 }
 
 async function save(): Promise<void> {
+  if (!loaded.value) return;
   try {
     form.value = await apiJson<IndexSettings>('/admin/api/settings/index', {
       method: 'PUT',
@@ -62,7 +76,7 @@ onMounted(() => {
 
 <template>
   <div style="display: flex; flex-direction: column; gap: 1.25rem;">
-    <div v-if="status" class="pt-banner" :class="{ 'is-error': statusKind === 'error' }" aria-live="polite">
+    <div role="status" aria-live="polite" :class="status ? ['pt-banner', statusKind === 'error' ? 'is-error' : ''] : 'sr-only'">
       {{ status }}
     </div>
 
@@ -99,7 +113,7 @@ onMounted(() => {
           <input v-model="form.hybrid_search" type="checkbox" />
           Hybrid search (<code>sqlite-vec</code> + <code>FTS5</code> via RRF)
         </label>
-        <button type="button" class="pt-btn pt-btn-primary" @click="save">Save</button>
+        <button type="button" class="pt-btn pt-btn-primary" :disabled="!loaded" @click="save">Save</button>
       </div>
     </div>
 

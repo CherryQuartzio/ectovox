@@ -67,9 +67,22 @@ function onRadiogroupKeydown(e: KeyboardEvent): void {
 }
 
 function onKeydown(e: KeyboardEvent): void {
-  if (props.open && e.key === 'Escape') {
+  if (!props.open) return;
+  if (e.key === 'Escape') {
     e.preventDefault();
     emit('close', true);
+  } else if (e.key === 'Tab' && dialogRef.value) {
+    const items = Array.from(dialogRef.value.querySelectorAll<HTMLElement>('button:not([disabled])'));
+    if (items.length === 0) return;
+    const first = items[0];
+    const last = items[items.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
   }
 }
 

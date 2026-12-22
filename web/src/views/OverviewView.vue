@@ -42,18 +42,23 @@ function formatRelative(iso: string | null | undefined): string {
 }
 
 async function load(): Promise<void> {
-  const [srcRes, modRes, embRes, accRes, statRes] = await Promise.all([
-    apiJson<SourceRecord[]>('/admin/api/sources').catch(() => []),
-    apiJson<ModelRecord[]>('/admin/api/models').catch(() => []),
-    apiJson<EmbeddingSettings>('/admin/api/settings/embedding').catch(() => null),
-    apiJson<AccessSettings>('/admin/api/settings/access').catch(() => null),
-    apiJson<LiveIndexStats>('/admin/api/index/stats').catch(() => null),
-  ]);
-  sources.value = srcRes;
-  models.value = modRes;
-  embedding.value = embRes;
-  access.value = accRes;
-  stats.value = statRes;
+  try {
+    const [srcRes, modRes, embRes, accRes, statRes] = await Promise.all([
+      apiJson<SourceRecord[]>('/admin/api/sources'),
+      apiJson<ModelRecord[]>('/admin/api/models'),
+      apiJson<EmbeddingSettings>('/admin/api/settings/embedding'),
+      apiJson<AccessSettings>('/admin/api/settings/access'),
+      apiJson<LiveIndexStats>('/admin/api/index/stats'),
+    ]);
+    sources.value = srcRes;
+    models.value = modRes;
+    embedding.value = embRes;
+    access.value = accRes;
+    stats.value = statRes;
+  } catch (err) {
+    statusKind.value = 'error';
+    statusMsg.value = err instanceof Error ? err.message : 'Failed to load overview metrics.';
+  }
 }
 
 const enabledSources = () => sources.value.filter((s) => s.enabled).length;
@@ -85,8 +90,15 @@ onMounted(() => {
 
 <template>
   <div style="display: flex; flex-direction: column; gap: 1.25rem;">
-    <div v-if="statusMsg" class="pt-banner" :class="{ 'is-error': statusKind === 'error' }" aria-live="polite">
+    <div role="status" aria-live="polite" :class="statusMsg ? ['pt-banner', statusKind === 'error' ? 'is-error' : ''] : 'sr-only'">
       {{ statusMsg }}
+    </div>
+
+    <div v-if="stats?.last_rebuild_error" class="pt-banner is-error">
+      <strong>Last rebuild error:</strong> {{ stats.last_rebuild_error }}
+    </div>
+    <div v-if="stats?.last_classifier_error" class="pt-banner is-warning">
+      <strong>Guardrail classifier warning:</strong> {{ stats.last_classifier_error }}
     </div>
 
     <section class="pt-card" style="gap: 1rem; padding: 1.15rem 1.25rem;" aria-labelledby="stats-heading">

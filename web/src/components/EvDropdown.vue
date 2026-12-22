@@ -49,6 +49,13 @@ function optionId(idx: number): string {
   return `${menuId}-opt-${idx}`;
 }
 
+function scrollActiveIntoView(): void {
+  void nextTick(() => {
+    const el = document.getElementById(optionId(activeIndex.value));
+    el?.scrollIntoView({ block: 'nearest' });
+  });
+}
+
 function openMenu(initialIndex?: number): void {
   if (props.disabled || props.options.length === 0) return;
   isOpen.value = true;
@@ -58,6 +65,7 @@ function openMenu(initialIndex?: number): void {
       : selectedIndex.value;
   void nextTick(() => {
     menuRef.value?.focus({ preventScroll: true });
+    scrollActiveIntoView();
   });
 }
 
@@ -95,15 +103,19 @@ function onMenuKeydown(e: KeyboardEvent): void {
   } else if (e.key === 'ArrowDown') {
     e.preventDefault();
     activeIndex.value = Math.min(max, activeIndex.value + 1);
+    scrollActiveIntoView();
   } else if (e.key === 'ArrowUp') {
     e.preventDefault();
     activeIndex.value = Math.max(0, activeIndex.value - 1);
+    scrollActiveIntoView();
   } else if (e.key === 'Home') {
     e.preventDefault();
     activeIndex.value = 0;
+    scrollActiveIntoView();
   } else if (e.key === 'End') {
     e.preventDefault();
     activeIndex.value = max;
+    scrollActiveIntoView();
   } else if (e.key === 'Enter' || e.key === ' ') {
     e.preventDefault();
     selectIndex(activeIndex.value);
@@ -133,8 +145,7 @@ onUnmounted(() => document.removeEventListener('mousedown', onDocumentPointerDow
       aria-haspopup="listbox"
       :aria-expanded="isOpen ? 'true' : 'false'"
       :aria-controls="menuId"
-      :aria-labelledby="labelledBy"
-      :aria-label="!labelledBy ? label : undefined"
+      :aria-labelledby="labelledBy ? `${labelledBy} ${triggerId}` : undefined"
       :disabled="disabled"
       @click="isOpen ? closeMenu(false) : openMenu()"
       @keydown="onTriggerKeydown"
