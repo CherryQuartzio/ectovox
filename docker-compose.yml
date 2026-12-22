@@ -1,0 +1,17 @@
+services:
+  ectovox:
+    build: .
+    container_name: ectovox
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      ECTOVOX_BIND: "0.0.0.0:8000"
+      ECTOVOX_DATA_DIR: "/data"
+    volumes:
+      - ectovox-data:/data
+    ports:
+      - "8000:8000"
+
+volumes:
+  ectovox-data:
