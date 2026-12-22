@@ -1,7 +1,10 @@
+use std::net::SocketAddr;
+
 use axum::{
     Json, Router,
-    extract::{FromRequestParts, State},
-    http::{StatusCode, request::Parts},
+    extract::{ConnectInfo, FromRequestParts, State},
+    http::{Extensions, HeaderMap, StatusCode, request::Parts},
+    response::IntoResponse,
     routing::{get, post},
 };
 use axum_extra::extract::{
@@ -9,6 +12,7 @@ use axum_extra::extract::{
     cookie::{Cookie, SameSite},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use time::Duration;
 
 use crate::auth::{
@@ -16,6 +20,7 @@ use crate::auth::{
     verify_admin_password,
 };
 use crate::error::AppError;
+use crate::rate_limit::resolve_client_ip;
 use crate::state::AppState;
 
 /// Extractor guaranteeing the request carries a valid admin session cookie.
@@ -68,18 +73,48 @@ pub fn router() -> Router<AppState> {
 
 async fn login(
     State(state): State<AppState>,
+    extensions: Extensions,
+    headers: HeaderMap,
     jar: CookieJar,
     Json(body): Json<LoginRequest>,
-) -> Result<(CookieJar, Json<AuthStatusResponse>), AppError> {
-    if !verify_admin_password(&state.db, &body.password)? {
+) -> Result<axum::response::Response, AppError> {
+    let cfg = state.current_config();
+    let peer_ip = extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip());
+    let client_ip = resolve_client_ip(peer_ip, &headers, &cfg.access.trusted_proxies);
+
+    if let Err(retry_after) = state.login_limiter.check(client_ip, 5, 30) {
+        return Ok((
+            StatusCode::TOO_MANY_REQUESTS,
+            [("Retry-After", retry_after.to_string())],
+            Json(json!({ "error": "Too many login attempts. Please wait and try again." })),
+        )
+            .into_response());
+    }
+
+    // Run Argon2id off the async runtime and cap concurrency to prevent CPU exhaustion.
+    let _permit = state
+        .auth_semaphore
+        .acquire()
+        .await
+        .map_err(|_| AppError::Internal("auth semaphore closed".into()))?;
+    let db = state.db.clone();
+    let candidate = body.password;
+    let valid = tokio::task::spawn_blocking(move || verify_admin_password(&db, &candidate))
+        .await
+        .map_err(|e| AppError::Internal(format!("password verify panicked: {e}")))??;
+
+    if !valid {
         return Err(AppError::Unauthorized);
     }
 
-    let ttl_days = state.current_config().access.session_ttl_days.max(1);
+    let ttl_days = cfg.access.session_ttl_days.clamp(1, 365);
     let token = create_session(&state.db, ttl_days)?;
 
     let cookie = Cookie::build((SESSION_COOKIE_NAME, token))
         .http_only(true)
+        .secure(state.cookie_secure)
         .same_site(SameSite::Lax)
         .path("/admin")
         .max_age(Duration::days(i64::from(ttl_days)))
@@ -90,7 +125,8 @@ async fn login(
         Json(AuthStatusResponse {
             authenticated: true,
         }),
-    ))
+    )
+        .into_response())
 }
 
 async fn logout(
@@ -102,6 +138,7 @@ async fn logout(
     }
     let removal = Cookie::build((SESSION_COOKIE_NAME, ""))
         .http_only(true)
+        .secure(state.cookie_secure)
         .same_site(SameSite::Lax)
         .path("/admin")
         .max_age(Duration::ZERO)
@@ -121,9 +158,21 @@ async fn change_password(
     jar: CookieJar,
     Json(body): Json<ChangePasswordRequest>,
 ) -> Result<(CookieJar, StatusCode), AppError> {
-    update_admin_password(&state.db, &body.current_password, &body.new_password)?;
+    let _permit = state
+        .auth_semaphore
+        .acquire()
+        .await
+        .map_err(|_| AppError::Internal("auth semaphore closed".into()))?;
+    let db = state.db.clone();
+    let cur = body.current_password;
+    let next = body.new_password;
+    tokio::task::spawn_blocking(move || update_admin_password(&db, &cur, &next))
+        .await
+        .map_err(|e| AppError::Internal(format!("password update panicked: {e}")))??;
+
     let removal = Cookie::build((SESSION_COOKIE_NAME, ""))
         .http_only(true)
+        .secure(state.cookie_secure)
         .same_site(SameSite::Lax)
         .path("/admin")
         .max_age(Duration::ZERO)

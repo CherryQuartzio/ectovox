@@ -66,6 +66,11 @@ pub fn bootstrap_admin_password(db: &Database, initial_password: &str) -> Result
             "ECTOVOX_ADMIN_PASSWORD must be set on first boot".into(),
         ));
     }
+    if initial_password.trim() == "change-me-on-first-boot" {
+        return Err(AppError::Internal(
+            "Refusing to bootstrap with placeholder password 'change-me-on-first-boot'".into(),
+        ));
+    }
 
     let hash = hash_password(initial_password)?;
     let now = Utc::now().to_rfc3339();
@@ -134,8 +139,14 @@ pub fn create_session(db: &Database, ttl_days: u32) -> Result<String, AppError> 
     let token = generate_session_token();
     let token_hash = hash_session_token(&token);
     let now = Utc::now();
-    let expires = now + Duration::days(i64::from(ttl_days.max(1)));
+    let safe_days = ttl_days.clamp(1, 365);
+    let expires = now + Duration::days(i64::from(safe_days));
     db.with_conn(|conn| {
+        // Periodically clear expired sessions so the table stays bounded.
+        let _ = conn.execute(
+            "DELETE FROM sessions WHERE expires_at <= ?1",
+            params![now.to_rfc3339()],
+        );
         conn.execute(
             "INSERT INTO sessions (token_hash, created_at, expires_at) VALUES (?1, ?2, ?3)",
             params![token_hash, now.to_rfc3339(), expires.to_rfc3339()],

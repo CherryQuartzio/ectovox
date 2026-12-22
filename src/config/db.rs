@@ -45,14 +45,12 @@ impl Database {
     }
 
     /// Run a closure with exclusive access to the SQLite connection.
+    /// Recovers gracefully from mutex poisoning so a single task panic never bricks the server.
     pub fn with_conn<T, F>(&self, f: F) -> Result<T, AppError>
     where
         F: FnOnce(&Connection) -> Result<T, AppError>,
     {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| AppError::Internal("sqlite mutex poisoned".into()))?;
+        let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         f(&guard)
     }
 
@@ -61,10 +59,7 @@ impl Database {
     where
         F: FnOnce(&mut Connection) -> Result<T, AppError>,
     {
-        let mut guard = self
-            .conn
-            .lock()
-            .map_err(|_| AppError::Internal("sqlite mutex poisoned".into()))?;
+        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         f(&mut guard)
     }
 }
@@ -186,6 +181,36 @@ fn configure_and_migrate(conn: &Connection) -> Result<(), AppError> {
     )
     .map_err(|e| AppError::Internal(format!("sqlite migration failed: {e}")))?;
 
+    // Additive column migrations for existing databases.
+    ensure_column(
+        conn,
+        "sources",
+        "public_base_url",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(
+        conn,
+        "models",
+        "supports_reasoning_effort",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+
+    Ok(())
+}
+
+fn ensure_column(conn: &Connection, table: &str, col: &str, decl: &str) -> Result<(), AppError> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    let exists = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| AppError::Internal(e.to_string()))?
+        .filter_map(|r| r.ok())
+        .any(|name| name == col);
+    if !exists {
+        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {decl}"), [])
+            .map_err(|e| AppError::Internal(format!("migration {table}.{col} failed: {e}")))?;
+    }
     Ok(())
 }
 

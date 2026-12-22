@@ -45,6 +45,23 @@ impl SecretBox {
         let key_path = data_dir.join(".master_key");
 
         if key_path.exists() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let meta = fs::metadata(&key_path)
+                    .map_err(|e| AppError::Internal(format!("failed to stat .master_key: {e}")))?;
+                let mode = meta.permissions().mode() & 0o777;
+                if mode & 0o077 != 0 {
+                    tracing::warn!(
+                        path = %key_path.display(),
+                        mode = format!("{mode:o}"),
+                        ".master_key had overly permissive mode; tightening to 0600"
+                    );
+                    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).map_err(
+                        |e| AppError::Internal(format!("failed to chmod .master_key: {e}")),
+                    )?;
+                }
+            }
             let raw = fs::read_to_string(&key_path)
                 .map_err(|e| AppError::Internal(format!("failed to read .master_key: {e}")))?;
             let decoded = B64
@@ -58,16 +75,7 @@ impl SecretBox {
 
         let key: [u8; KEY_LEN] = rand::rng().random();
         let encoded = B64.encode(key);
-        fs::write(&key_path, encoded)
-            .map_err(|e| AppError::Internal(format!("failed to write .master_key: {e}")))?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = fs::Permissions::from_mode(0o600);
-            fs::set_permissions(&key_path, perms)
-                .map_err(|e| AppError::Internal(format!("failed to chmod .master_key: {e}")))?;
-        }
+        write_key_file_secure(&key_path, encoded.as_bytes())?;
 
         tracing::warn!(
             path = %key_path.display(),
@@ -118,6 +126,27 @@ impl SecretBox {
         String::from_utf8(plaintext)
             .map_err(|_| AppError::Internal("decrypted secret is not valid UTF-8".into()))
     }
+}
+
+/// Atomically create the master key file with `0600` permissions on Unix so it is
+/// never world-readable, even briefly.
+fn write_key_file_secure(path: &Path, contents: &[u8]) -> Result<(), AppError> {
+    use std::io::Write;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| AppError::Internal(format!("failed to create .master_key: {e}")))?;
+    file.write_all(contents)
+        .map_err(|e| AppError::Internal(format!("failed to write .master_key: {e}")))?;
+    file.sync_all()
+        .map_err(|e| AppError::Internal(format!("failed to sync .master_key: {e}")))?;
+    Ok(())
 }
 
 /// Returns true if a non-empty encrypted secret is stored.

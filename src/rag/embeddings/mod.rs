@@ -29,6 +29,7 @@ pub enum ActiveEmbedder {
         query_prompt: String,
         document_prompt: String,
         truncate_dim: usize,
+        allow_private: bool,
     },
 }
 
@@ -39,6 +40,7 @@ impl ActiveEmbedder {
         api_key: &str,
         cache_dir: &Path,
         http: reqwest::Client,
+        allow_private: bool,
     ) -> Result<Self, AppError> {
         if settings.backend == "remote" {
             return Ok(Self::Remote {
@@ -49,6 +51,7 @@ impl ActiveEmbedder {
                 query_prompt: settings.query_prompt.clone(),
                 document_prompt: settings.document_prompt.clone(),
                 truncate_dim: settings.truncate_dim,
+                allow_private,
             });
         }
         let local_model = local::LocalEmbedder::load(settings, hf_token, cache_dir)?;
@@ -74,6 +77,7 @@ impl ActiveEmbedder {
                 model,
                 document_prompt,
                 truncate_dim,
+                allow_private,
                 ..
             } => {
                 let prefixed: Vec<String> = texts
@@ -87,6 +91,7 @@ impl ActiveEmbedder {
                     model,
                     &prefixed,
                     *truncate_dim,
+                    *allow_private,
                 )
                 .await
             }
@@ -109,6 +114,7 @@ impl ActiveEmbedder {
                 model,
                 query_prompt,
                 truncate_dim,
+                allow_private,
                 ..
             } => {
                 let prefixed = vec![format!("{query_prompt}{text}")];
@@ -119,6 +125,7 @@ impl ActiveEmbedder {
                     model,
                     &prefixed,
                     *truncate_dim,
+                    *allow_private,
                 )
                 .await?;
                 res.pop().ok_or_else(|| {
@@ -127,6 +134,23 @@ impl ActiveEmbedder {
             }
         }
     }
+}
+
+/// Stable fingerprint for an embedding configuration so switching models (even with matching
+/// vector dimensions like BGE-M3 and Qwen3-0.6B at 1024-d) triggers a safe rebuild and prevents
+/// mixing incompatible vector spaces.
+pub fn embedding_fingerprint(settings: &EmbeddingSettings) -> String {
+    format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}",
+        settings.backend.trim(),
+        settings.model_id.trim(),
+        settings.onnx_file.trim(),
+        settings.pooling.trim(),
+        settings.remote_base_url.trim().trim_end_matches('/'),
+        settings.truncate_dim,
+        settings.query_prompt,
+        settings.document_prompt,
+    )
 }
 
 /// Optional Matryoshka truncation followed by L2 normalization for cosine similarity.

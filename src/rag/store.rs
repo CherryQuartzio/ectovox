@@ -1,10 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
-use rusqlite::params;
+use rusqlite::{Connection, params};
 use serde::Serialize;
 
 use crate::config::db::{Database, recreate_vec_table};
+use crate::config::repo::{IndexMeta, KEY_INDEX_META, load_setting, save_setting};
 use crate::error::AppError;
 use crate::rag::chunker::DocumentChunk;
 use crate::rag::embeddings::vec_to_le_bytes;
@@ -30,12 +31,68 @@ pub struct IndexStats {
     pub excluded: usize,
 }
 
-/// Replace the persisted documents, chunks, FTS5 table, and `sqlite-vec` table atomically.
-pub fn replace_index(
+/// Remove all persisted index rows (documents, chunks, FTS5, `sqlite-vec`) for one source.
+pub fn purge_source_index(db: &Database, source_id: &str) -> Result<(), AppError> {
+    db.with_conn_mut(|conn| {
+        let tx = conn
+            .transaction()
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        delete_source_rows(&tx, source_id)?;
+        tx.commit().map_err(|e| AppError::Internal(e.to_string()))?;
+        Ok(())
+    })
+}
+
+fn delete_source_rows(conn: &Connection, source_id: &str) -> Result<(), AppError> {
+    let has_vec: bool = conn
+        .query_row(
+            "SELECT count(*) > 0 FROM sqlite_master WHERE name = 'chunks_vec'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+
+    if has_vec {
+        conn.execute(
+            "DELETE FROM chunks_vec WHERE rowid IN (SELECT rowid FROM chunks WHERE source_id = ?1)",
+            params![source_id],
+        )
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    }
+
+    conn.execute(
+        "DELETE FROM chunks_fts WHERE chunk_id IN (SELECT chunk_id FROM chunks WHERE source_id = ?1)",
+        params![source_id],
+    )
+    .map_err(|e| AppError::Internal(e.to_string()))?;
+    conn.execute(
+        "DELETE FROM chunks WHERE source_id = ?1",
+        params![source_id],
+    )
+    .map_err(|e| AppError::Internal(e.to_string()))?;
+    conn.execute(
+        "DELETE FROM documents WHERE source_id = ?1",
+        params![source_id],
+    )
+    .map_err(|e| AppError::Internal(e.to_string()))?;
+    Ok(())
+}
+
+/// Atomically swap index rows for the given sources inside a single SQLite transaction.
+///
+/// - When `full_vec_reset` is `true` (embedding model/dimension changed), `chunks_vec` is
+///   dropped and recreated *inside* the transaction and all tables are refreshed.
+/// - Otherwise only `replace_source_ids` are replaced so temporarily failing sources keep their
+///   previously indexed documents intact.
+/// - Any document whose `source_id` no longer exists (deleted mid-rebuild) is safely skipped.
+pub fn replace_index_partial(
     db: &Database,
+    replace_source_ids: &[String],
     docs: &[SourceDocument],
     chunks: &[DocumentChunk],
     vectors: &[Vec<f32>],
+    full_vec_reset: bool,
+    embedding_fingerprint: &str,
 ) -> Result<IndexStats, AppError> {
     if chunks.len() != vectors.len() {
         return Err(AppError::Internal(format!(
@@ -54,22 +111,68 @@ pub fn replace_index(
     }
 
     db.with_conn_mut(|conn| {
-        if dim > 0 {
-            recreate_vec_table(conn, dim)?;
-        }
-
         let tx = conn
             .transaction()
             .map_err(|e| AppError::Internal(e.to_string()))?;
 
-        tx.execute("DELETE FROM chunks_fts", [])
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        tx.execute("DELETE FROM chunks", [])
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        tx.execute("DELETE FROM documents", [])
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+        // Check which sources still exist so a concurrent delete can't abort the commit via FK.
+        let mut live_sources = HashSet::new();
+        {
+            let mut stmt = tx
+                .prepare("SELECT id FROM sources")
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            let iter = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            for id in iter.flatten() {
+                live_sources.insert(id);
+            }
+        }
 
+        if full_vec_reset {
+            tx.execute("DELETE FROM chunks_fts", [])
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            tx.execute("DELETE FROM chunks", [])
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            tx.execute("DELETE FROM documents", [])
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            if dim > 0 {
+                recreate_vec_table(&tx, dim)?;
+            } else {
+                tx.execute_batch("DROP TABLE IF EXISTS chunks_vec;")
+                    .map_err(|e| AppError::Internal(e.to_string()))?;
+            }
+        } else {
+            for sid in replace_source_ids {
+                delete_source_rows(&tx, sid)?;
+            }
+            if dim > 0 {
+                let has_vec: bool = tx
+                    .query_row(
+                        "SELECT count(*) > 0 FROM sqlite_master WHERE name = 'chunks_vec'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(false);
+                if !has_vec {
+                    recreate_vec_table(&tx, dim)?;
+                }
+            }
+        }
+
+        let has_vec: bool = tx
+            .query_row(
+                "SELECT count(*) > 0 FROM sqlite_master WHERE name = 'chunks_vec'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+
+        let mut inserted_docs = HashSet::new();
         for doc in docs {
+            if !live_sources.contains(&doc.source_id) {
+                continue;
+            }
             let doc_id = format!("{}:{}", doc.source_id, doc.external_id);
             let count = chunk_counts.get(&doc_id).copied().unwrap_or(0);
             let tags_json = serde_json::to_string(&doc.tags).unwrap_or_else(|_| "[]".into());
@@ -88,9 +191,13 @@ pub fn replace_index(
                 ],
             )
             .map_err(|e| AppError::Internal(e.to_string()))?;
+            inserted_docs.insert(doc_id);
         }
 
         for (chunk, vec) in chunks.iter().zip(vectors.iter()) {
+            if !inserted_docs.contains(&chunk.document_id) {
+                continue;
+            }
             let meta_json = serde_json::json!({
                 "title": chunk.title,
                 "url": chunk.url,
@@ -120,7 +227,7 @@ pub fn replace_index(
             )
             .map_err(|e| AppError::Internal(e.to_string()))?;
 
-            if dim > 0 {
+            if has_vec && dim > 0 {
                 let bytes = vec_to_le_bytes(vec);
                 tx.execute(
                     "INSERT INTO chunks_vec (rowid, embedding) VALUES (?1, ?2)",
@@ -135,7 +242,30 @@ pub fn replace_index(
         Ok(())
     })?;
 
+    if full_vec_reset || !embedding_fingerprint.is_empty() {
+        let mut meta: IndexMeta = load_setting(db, KEY_INDEX_META).unwrap_or_default();
+        if !embedding_fingerprint.is_empty() {
+            meta.embedding_fingerprint = embedding_fingerprint.to_string();
+        }
+        if dim > 0 {
+            meta.dim = dim;
+        }
+        meta.last_rebuild_at = Some(now);
+        meta.last_rebuild_error = None;
+        let _ = save_setting(db, KEY_INDEX_META, &meta);
+    }
+
     get_index_stats(db)
+}
+
+#[cfg(test)]
+pub fn replace_index(
+    db: &Database,
+    docs: &[SourceDocument],
+    chunks: &[DocumentChunk],
+    vectors: &[Vec<f32>],
+) -> Result<IndexStats, AppError> {
+    replace_index_partial(db, &[], docs, chunks, vectors, true, "test")
 }
 
 pub fn get_index_stats(db: &Database) -> Result<IndexStats, AppError> {
@@ -164,6 +294,8 @@ pub fn get_index_stats(db: &Database) -> Result<IndexStats, AppError> {
 }
 
 /// Hybrid vector (`sqlite-vec`) + keyword (`FTS5`) search fused with Reciprocal Rank Fusion (RRF).
+/// Skips vector matching when the active embedder's fingerprint disagrees with the stored index so
+/// incompatible vector spaces (even with identical dimensions) never return garbage hits.
 pub fn search_hybrid(
     db: &Database,
     query_text: &str,
@@ -171,8 +303,8 @@ pub fn search_hybrid(
     top_k: usize,
     use_fts: bool,
 ) -> Result<Vec<SearchHit>, AppError> {
-    let k = top_k.max(1);
-    let candidate_k = k.saturating_mul(4).max(16);
+    let k = top_k.clamp(1, 256);
+    let candidate_k = k.saturating_mul(4).clamp(16, 1024);
     const RRF_K: f64 = 60.0;
 
     db.with_conn(|conn| {
@@ -203,8 +335,14 @@ pub fn search_hybrid(
                 })
                 .map_err(|e| AppError::Internal(e.to_string()))?;
             for (rank, id_res) in ids.enumerate() {
-                if let Ok(cid) = id_res {
-                    *scores.entry(cid).or_insert(0.0) += 1.0 / (RRF_K + rank as f64 + 1.0);
+                match id_res {
+                    Ok(cid) => {
+                        *scores.entry(cid).or_insert(0.0) += 1.0 / (RRF_K + rank as f64 + 1.0);
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "vector search row error");
+                        break;
+                    }
                 }
             }
         }
@@ -303,6 +441,7 @@ mod tests {
                 kind: SourceKind::Ghost,
                 enabled: true,
                 location: "https://example.com".into(),
+                public_base_url: String::new(),
                 fetch_mode: "http".into(),
                 api_key: None,
                 tag_mode: TagFilterMode::Exclude,
@@ -347,5 +486,86 @@ mod tests {
 
         let hits = search_hybrid(&db, "Ectovox LXC", &[0.95, 0.05, 0.0, 0.0], 2, true).unwrap();
         assert_eq!(hits[0].title, "Proxmox Homelab");
+    }
+
+    #[test]
+    fn partial_replace_preserves_other_source_and_purge_cleans_all_tables() {
+        let db = Database::open_in_memory().unwrap();
+        let sb = SecretBox::from_bytes(&[2u8; 32]);
+        for id in ["s1", "s2"] {
+            upsert_source(
+                &db,
+                &sb,
+                UpsertSourceInput {
+                    id: id.into(),
+                    name: id.into(),
+                    kind: SourceKind::Ghost,
+                    enabled: true,
+                    location: "https://example.com".into(),
+                    public_base_url: String::new(),
+                    fetch_mode: "http".into(),
+                    api_key: None,
+                    tag_mode: TagFilterMode::Exclude,
+                    tags: vec![],
+                    skip_index_pages: true,
+                    ignore_encrypted: true,
+                },
+            )
+            .unwrap();
+        }
+
+        let docs = vec![
+            SourceDocument {
+                source_id: "s1".into(),
+                external_id: "a".into(),
+                title: "Source One".into(),
+                url: "https://example.com/a".into(),
+                text: "Alpha content stays when s2 updates.".into(),
+                tags: vec![],
+                authors: vec![],
+                published_at: None,
+            },
+            SourceDocument {
+                source_id: "s2".into(),
+                external_id: "b".into(),
+                title: "Source Two".into(),
+                url: "https://example.com/b".into(),
+                text: "Beta content old.".into(),
+                tags: vec![],
+                authors: vec![],
+                published_at: None,
+            },
+        ];
+        let chunks = chunk_documents(&docs, 200, 20);
+        let vecs = vec![vec![1.0_f32, 0.0], vec![0.0_f32, 1.0]];
+        replace_index_partial(&db, &[], &docs, &chunks, &vecs, true, "fp1").unwrap();
+
+        let new_s2 = vec![SourceDocument {
+            source_id: "s2".into(),
+            external_id: "b".into(),
+            title: "Source Two Updated".into(),
+            url: "https://example.com/b".into(),
+            text: "Beta content new.".into(),
+            tags: vec![],
+            authors: vec![],
+            published_at: None,
+        }];
+        let new_chunks = chunk_documents(&new_s2, 200, 20);
+        let stats = replace_index_partial(
+            &db,
+            &["s2".into()],
+            &new_s2,
+            &new_chunks,
+            &[vec![0.0_f32, 1.0]],
+            false,
+            "fp1",
+        )
+        .unwrap();
+        assert_eq!(stats.documents, 2);
+
+        purge_source_index(&db, "s1").unwrap();
+        let after = get_index_stats(&db).unwrap();
+        assert_eq!(after.documents, 1);
+        assert_eq!(after.chunks, 1);
     }
 }

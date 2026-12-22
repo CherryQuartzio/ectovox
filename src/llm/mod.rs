@@ -52,8 +52,12 @@ pub fn build_model(model: &ModelWithSecret) -> DynModel<Completion> {
 
 fn classify_error(err_str: String) -> LlmError {
     let lower = err_str.to_ascii_lowercase();
-    if lower.contains("429")
-        || lower.contains("503")
+    if lower.contains("status 429")
+        || lower.contains("http 429")
+        || lower.contains("429 too many")
+        || lower.contains("status 503")
+        || lower.contains("http 503")
+        || lower.contains("503 service")
         || lower.contains("rate limit")
         || lower.contains("rate_limit")
         || lower.contains("too many requests")
@@ -66,12 +70,15 @@ fn classify_error(err_str: String) -> LlmError {
 }
 
 /// Build a `CompletionRequest` from system prompt + prior turns + latest user turn.
+/// Only attaches `reasoning_effort` for models explicitly flagged as supporting it,
+/// avoiding HTTP 400 errors on Anthropic and standard OpenAI-compatible endpoints.
 pub fn build_completion_request(
     system_prompt: &str,
     history: &[(String, String)],
     temperature: Option<f64>,
     max_tokens: Option<u64>,
     reasoning_effort: &str,
+    supports_reasoning_effort: bool,
     enable_reasoning: bool,
 ) -> CompletionRequest {
     let latest = history
@@ -102,9 +109,7 @@ pub fn build_completion_request(
         req.max_tokens = Some(m);
     }
 
-    if !enable_reasoning {
-        req.additional_params = Some(serde_json::json!({ "reasoning_effort": "none" }));
-    } else if !reasoning_effort.trim().is_empty() {
+    if supports_reasoning_effort && enable_reasoning && !reasoning_effort.trim().is_empty() {
         req.additional_params = Some(serde_json::json!({
             "reasoning_effort": reasoning_effort.trim()
         }));

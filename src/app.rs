@@ -4,11 +4,9 @@ use axum::{
     Router,
     http::{HeaderValue, Method, header},
 };
-use tower_governor::{
-    GovernorLayer, governor::GovernorConfigBuilder, key_extractor::SmartIpKeyExtractor,
-};
 use tower_http::{
     cors::{AllowOrigin, CorsLayer},
+    set_header::SetResponseHeaderLayer,
     trace::TraceLayer,
 };
 
@@ -32,27 +30,34 @@ pub fn build_router(state: AppState) -> Router {
                 .any(|o| o == "*" || o.trim_end_matches('/') == origin_str.trim_end_matches('/'))
         }));
 
-    let per_min = state.current_config().access.rate_limit_per_min.max(1);
-    let governor_conf = Arc::new(
-        GovernorConfigBuilder::default()
-            .key_extractor(SmartIpKeyExtractor)
-            .per_second((60 / per_min.min(60)).max(1).into())
-            .burst_size(per_min)
-            .finish()
-            .expect("valid rate limiter configuration"),
-    );
-
-    let chat_routes = api::chat::router()
-        .layer(GovernorLayer::new(governor_conf))
+    // Both `POST /chat` and `GET /chat/models` are cross-origin public API routes.
+    let public_chat_routes = api::chat::router()
+        .merge(api::admin::public_router())
         .layer(cors);
 
     Router::new()
-        .merge(chat_routes)
+        .merge(public_chat_routes)
         .merge(auth::routes::router())
         .merge(api::admin::router())
         .merge(api::health::router())
         .with_state(state)
         .merge(ui::router())
+        .layer(SetResponseHeaderLayer::overriding(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::X_FRAME_OPTIONS,
+            HeaderValue::from_static("DENY"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("same-origin"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("frame-ancestors 'none'"),
+        ))
         .layer(TraceLayer::new_for_http())
 }
 
@@ -111,13 +116,17 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::X_FRAME_OPTIONS).unwrap(),
+            "DENY"
+        );
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let html = String::from_utf8(body.to_vec()).unwrap();
         assert!(html.contains("Ectovox Settings"));
     }
 
     #[tokio::test]
-    async fn admin_api_requires_auth_and_public_models_hides_secrets() {
+    async fn admin_api_requires_auth_and_public_models_is_cors_and_solorium_compatible() {
         let state = test_state();
         let app = build_router(state);
 
@@ -154,8 +163,37 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("Secure"));
         let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
 
+        // Allow an origin so we can assert CORS headers on `/chat/models`.
+        let access = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/admin/api/settings/access")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &cookie_pair)
+                    .body(Body::from(
+                        r#"{"allowed_origins":["https://blog.example.com"]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(access.status(), StatusCode::OK);
+
+        let payload = r#"{
+            "display_name": "Llama 3.3 70B",
+            "model_id": "llama-3.3-70b-versatile",
+            "provider": "openai",
+            "base_url": "https://api.groq.com/openai/v1",
+            "api_key": "gsk-secret-never-leak",
+            "context_limit": 131072,
+            "enabled": true,
+            "is_default": true
+        }"#;
         let create = app
             .clone()
             .oneshot(
@@ -164,41 +202,55 @@ mod tests {
                     .uri("/admin/api/models")
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::COOKIE, &cookie_pair)
-                    .body(Body::from(
-                        r#"{
-                            "display_name": "Llama 3.3 70B",
-                            "model_id": "llama-3.3-70b-versatile",
-                            "provider": "openai",
-                            "base_url": "https://api.groq.com/openai/v1",
-                            "api_key": "gsk-secret-never-leak",
-                            "context_limit": 131072,
-                            "enabled": true,
-                            "is_default": true
-                        }"#,
-                    ))
+                    .body(Body::from(payload))
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(create.status(), StatusCode::CREATED);
 
+        // Duplicate slug creation must return 409 Conflict instead of overwriting.
+        let dup = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/api/models")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &cookie_pair)
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup.status(), StatusCode::CONFLICT);
+
         let public = app
             .oneshot(
                 Request::builder()
                     .uri("/chat/models")
+                    .header(header::ORIGIN, "https://blog.example.com")
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(public.status(), StatusCode::OK);
+        assert_eq!(
+            public
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .unwrap(),
+            "https://blog.example.com"
+        );
         let raw = public.into_body().collect().await.unwrap().to_bytes();
         let text = String::from_utf8(raw.to_vec()).unwrap();
         assert!(!text.contains("gsk-secret-never-leak"));
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(json["default"], "llama-3-3-70b");
-        assert_eq!(json["models"][0]["display_name"], "Llama 3.3 70B");
-        assert_eq!(json["models"][0]["context_limit"], 131072);
+        assert_eq!(json["models"][0], "llama-3-3-70b");
+        assert_eq!(json["model_details"][0]["display_name"], "Llama 3.3 70B");
+        assert_eq!(json["model_details"][0]["context_limit"], 131072);
     }
 
     #[tokio::test]

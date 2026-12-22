@@ -184,16 +184,34 @@ fn load_custom_hf_onnx(
         tokenizer_config_file: read_optional("tokenizer_config.json"),
     };
 
-    let pooling = match settings.pooling.as_str() {
+    let pooling = match settings.pooling.trim().to_ascii_lowercase().as_str() {
+        "" | "mean" => Pooling::Mean,
         "cls" => Pooling::Cls,
-        _ => Pooling::Mean,
+        other => {
+            return Err(AppError::BadRequest(format!(
+                "Unsupported ONNX pooling mode '{other}'. Supported modes: 'mean', 'cls'."
+            )));
+        }
     };
 
     let onnx_bytes = std::fs::read(&onnx_path)
         .map_err(|e| AppError::Internal(format!("failed to read ONNX weights: {e}")))?;
 
-    let user_model =
+    let mut user_model =
         UserDefinedEmbeddingModel::new(onnx_bytes, tokenizer_files).with_pooling(pooling);
+
+    // Load optional external initializer data file (e.g. `onnx/model_quantized.onnx_data`).
+    let ext_candidate = format!("{onnx_file_name}_data");
+    if let Ok(ext_path) = repo.get(&ext_candidate)
+        && let Ok(ext_bytes) = std::fs::read(&ext_path)
+    {
+        let file_name = std::path::Path::new(&ext_candidate)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("model.onnx_data")
+            .to_string();
+        user_model = user_model.with_external_initializer(file_name, ext_bytes);
+    }
     let mut opts = InitOptionsUserDefined::new();
     if settings.cpu_threads > 0 {
         opts = opts.with_intra_threads(settings.cpu_threads);

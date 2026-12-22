@@ -14,10 +14,22 @@ pub const KEY_ASSISTANT: &str = "assistant";
 pub const KEY_INDEX: &str = "index";
 pub const KEY_EMBEDDING: &str = "embedding";
 pub const KEY_ACCESS: &str = "access";
+pub const KEY_INDEX_META: &str = "index_meta";
 
 pub const SECRET_EMBEDDING_HF_TOKEN: &str = "embedding_hf_token";
 pub const SECRET_EMBEDDING_API_KEY: &str = "embedding_api_key";
 pub const SECRET_WEBHOOK_REFRESH: &str = "webhook_refresh_secret";
+
+/// Persisted metadata about the currently committed vector index.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct IndexMeta {
+    pub embedding_fingerprint: String,
+    pub dim: usize,
+    pub last_rebuild_at: Option<String>,
+    pub last_rebuild_error: Option<String>,
+    pub last_classifier_error: Option<String>,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SourceRecord {
@@ -26,6 +38,7 @@ pub struct SourceRecord {
     pub kind: SourceKind,
     pub enabled: bool,
     pub location: String,
+    pub public_base_url: String,
     pub fetch_mode: String,
     pub has_api_key: bool,
     pub tag_mode: TagFilterMode,
@@ -55,6 +68,7 @@ pub struct ModelRecord {
     pub has_api_key: bool,
     pub context_limit: usize,
     pub reasoning_effort: String,
+    pub supports_reasoning_effort: bool,
     pub enabled: bool,
     pub is_default: bool,
     pub sort_order: i32,
@@ -157,7 +171,8 @@ pub fn list_sources(db: &Database) -> Result<Vec<SourceRecord>, AppError> {
             .prepare(
                 "SELECT id, name, kind, enabled, location, fetch_mode, api_key_enc,
                         tag_mode, tags_json, skip_index_pages, ignore_encrypted,
-                        last_sync_at, last_indexed_count, last_excluded_count, last_error
+                        last_sync_at, last_indexed_count, last_excluded_count, last_error,
+                        public_base_url
                  FROM sources ORDER BY name ASC",
             )
             .map_err(|e| AppError::Internal(e.to_string()))?;
@@ -172,6 +187,7 @@ pub fn list_sources(db: &Database) -> Result<Vec<SourceRecord>, AppError> {
                     kind: SourceKind::from_db(&r.get::<_, String>(2)?),
                     enabled: r.get::<_, i64>(3)? != 0,
                     location: r.get(4)?,
+                    public_base_url: r.get(15)?,
                     fetch_mode: r.get(5)?,
                     has_api_key: !api_key_enc.is_empty(),
                     tag_mode: TagFilterMode::from_db(&r.get::<_, String>(7)?),
@@ -200,7 +216,8 @@ pub fn get_source_with_secret(
         conn.query_row(
             "SELECT id, name, kind, enabled, location, fetch_mode, api_key_enc,
                     tag_mode, tags_json, skip_index_pages, ignore_encrypted,
-                    last_sync_at, last_indexed_count, last_excluded_count, last_error
+                    last_sync_at, last_indexed_count, last_excluded_count, last_error,
+                    public_base_url
              FROM sources WHERE id = ?1",
             params![id],
             |r| {
@@ -214,6 +231,7 @@ pub fn get_source_with_secret(
                         kind: SourceKind::from_db(&r.get::<_, String>(2)?),
                         enabled: r.get::<_, i64>(3)? != 0,
                         location: r.get(4)?,
+                        public_base_url: r.get(15)?,
                         fetch_mode: r.get(5)?,
                         has_api_key: !api_key_enc.is_empty(),
                         tag_mode: TagFilterMode::from_db(&r.get::<_, String>(7)?),
@@ -242,18 +260,26 @@ pub fn get_source_with_secret(
     }
 }
 
+pub type EnabledSourcesResult = (Vec<SourceWithSecret>, Vec<(String, String)>);
+
 pub fn list_enabled_sources_with_secrets(
     db: &Database,
     secrets: &SecretBox,
-) -> Result<Vec<SourceWithSecret>, AppError> {
+) -> Result<EnabledSourcesResult, AppError> {
     let all = list_sources(db)?;
     let mut out = Vec::new();
+    let mut errors = Vec::new();
     for s in all.into_iter().filter(|s| s.enabled) {
-        if let Some(full) = get_source_with_secret(db, secrets, &s.id)? {
-            out.push(full);
+        match get_source_with_secret(db, secrets, &s.id) {
+            Ok(Some(full)) => out.push(full),
+            Ok(None) => {}
+            Err(err) => {
+                tracing::error!(source = %s.name, error = %err, "failed to decrypt source secret");
+                errors.push((s.id, err.to_string()));
+            }
         }
     }
-    Ok(out)
+    Ok((out, errors))
 }
 
 #[derive(Debug, Clone)]
@@ -263,6 +289,7 @@ pub struct UpsertSourceInput {
     pub kind: SourceKind,
     pub enabled: bool,
     pub location: String,
+    pub public_base_url: String,
     pub fetch_mode: String,
     /// `None` preserves the existing encrypted key; `Some("")` clears it.
     pub api_key: Option<String>,
@@ -298,14 +325,15 @@ pub fn upsert_source(
     db.with_conn(|conn| {
         conn.execute(
             "INSERT INTO sources (
-                id, name, kind, enabled, location, fetch_mode, api_key_enc,
+                id, name, kind, enabled, location, public_base_url, fetch_mode, api_key_enc,
                 tag_mode, tags_json, skip_index_pages, ignore_encrypted
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 kind = excluded.kind,
                 enabled = excluded.enabled,
                 location = excluded.location,
+                public_base_url = excluded.public_base_url,
                 fetch_mode = excluded.fetch_mode,
                 api_key_enc = excluded.api_key_enc,
                 tag_mode = excluded.tag_mode,
@@ -318,6 +346,7 @@ pub fn upsert_source(
                 input.kind.as_str(),
                 i64::from(input.enabled),
                 input.location,
+                input.public_base_url,
                 input.fetch_mode,
                 api_key_enc,
                 input.tag_mode.as_str(),
@@ -349,7 +378,8 @@ pub fn list_models(db: &Database) -> Result<Vec<ModelRecord>, AppError> {
         let mut stmt = conn
             .prepare(
                 "SELECT id, display_name, model_id, provider, base_url, api_key_enc,
-                        context_limit, reasoning_effort, enabled, is_default, sort_order
+                        context_limit, reasoning_effort, enabled, is_default, sort_order,
+                        supports_reasoning_effort
                  FROM models ORDER BY sort_order ASC, display_name ASC",
             )
             .map_err(|e| AppError::Internal(e.to_string()))?;
@@ -365,6 +395,7 @@ pub fn list_models(db: &Database) -> Result<Vec<ModelRecord>, AppError> {
                     has_api_key: !api_key_enc.is_empty(),
                     context_limit: r.get::<_, i64>(6)? as usize,
                     reasoning_effort: r.get(7)?,
+                    supports_reasoning_effort: r.get::<_, i64>(11)? != 0,
                     enabled: r.get::<_, i64>(8)? != 0,
                     is_default: r.get::<_, i64>(9)? != 0,
                     sort_order: r.get(10)?,
@@ -385,7 +416,8 @@ pub fn get_model_with_secret(
     let row = db.with_conn(|conn| {
         conn.query_row(
             "SELECT id, display_name, model_id, provider, base_url, api_key_enc,
-                    context_limit, reasoning_effort, enabled, is_default, sort_order
+                    context_limit, reasoning_effort, enabled, is_default, sort_order,
+                    supports_reasoning_effort
              FROM models WHERE id = ?1",
             params![id],
             |r| {
@@ -400,6 +432,7 @@ pub fn get_model_with_secret(
                         has_api_key: !api_key_enc.is_empty(),
                         context_limit: r.get::<_, i64>(6)? as usize,
                         reasoning_effort: r.get(7)?,
+                        supports_reasoning_effort: r.get::<_, i64>(11)? != 0,
                         enabled: r.get::<_, i64>(8)? != 0,
                         is_default: r.get::<_, i64>(9)? != 0,
                         sort_order: r.get(10)?,
@@ -432,6 +465,7 @@ pub struct UpsertModelInput {
     pub api_key: Option<String>,
     pub context_limit: usize,
     pub reasoning_effort: String,
+    pub supports_reasoning_effort: bool,
     pub enabled: bool,
     pub is_default: bool,
     pub sort_order: i32,
@@ -468,8 +502,8 @@ pub fn upsert_model(
         tx.execute(
             "INSERT INTO models (
                 id, display_name, model_id, provider, base_url, api_key_enc,
-                context_limit, reasoning_effort, enabled, is_default, sort_order
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                context_limit, reasoning_effort, supports_reasoning_effort, enabled, is_default, sort_order
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(id) DO UPDATE SET
                 display_name = excluded.display_name,
                 model_id = excluded.model_id,
@@ -478,6 +512,7 @@ pub fn upsert_model(
                 api_key_enc = excluded.api_key_enc,
                 context_limit = excluded.context_limit,
                 reasoning_effort = excluded.reasoning_effort,
+                supports_reasoning_effort = excluded.supports_reasoning_effort,
                 enabled = excluded.enabled,
                 is_default = excluded.is_default,
                 sort_order = excluded.sort_order",
@@ -490,6 +525,7 @@ pub fn upsert_model(
                 api_key_enc,
                 input.context_limit as i64,
                 input.reasoning_effort,
+                i64::from(input.supports_reasoning_effort),
                 i64::from(input.enabled),
                 i64::from(input.is_default),
                 input.sort_order,
@@ -503,6 +539,24 @@ pub fn upsert_model(
     get_model_with_secret(db, secrets, &input.id)?
         .map(|m| m.meta)
         .ok_or_else(|| AppError::Internal("model vanished after upsert".into()))
+}
+
+/// Returns `true` if two base URLs point to different origins/hosts (used to prevent saved API keys
+/// from leaking to a newly redirected endpoint).
+pub fn endpoint_changed(old_url: &str, new_url: &str) -> bool {
+    let norm = |s: &str| {
+        let t = s.trim().trim_end_matches('/');
+        match reqwest::Url::parse(t) {
+            Ok(u) => format!(
+                "{}://{}:{}",
+                u.scheme(),
+                u.host_str().unwrap_or("").to_ascii_lowercase(),
+                u.port_or_known_default().unwrap_or(0)
+            ),
+            Err(_) => t.to_ascii_lowercase(),
+        }
+    };
+    norm(old_url) != norm(new_url)
 }
 
 pub fn delete_model(db: &Database, id: &str) -> Result<bool, AppError> {
@@ -573,6 +627,7 @@ mod tests {
                 kind: SourceKind::Ghost,
                 enabled: true,
                 location: "https://quangmn.com".into(),
+                public_base_url: String::new(),
                 fetch_mode: "http".into(),
                 api_key: Some("ghost-secret".into()),
                 tag_mode: TagFilterMode::Exclude,
@@ -593,6 +648,7 @@ mod tests {
                 kind: SourceKind::Ghost,
                 enabled: true,
                 location: "https://quangmn.com".into(),
+                public_base_url: String::new(),
                 fetch_mode: "http".into(),
                 api_key: None,
                 tag_mode: TagFilterMode::Include,
@@ -619,6 +675,7 @@ mod tests {
                 api_key: Some("groq-key".into()),
                 context_limit: 131072,
                 reasoning_effort: String::new(),
+                supports_reasoning_effort: false,
                 enabled: true,
                 is_default: true,
                 sort_order: 0,

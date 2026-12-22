@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
+use crate::net::{
+    MAX_EMBED_BODY_BYTES, read_bounded_text, sanitize_reqwest_error, validate_outbound_url,
+};
 use crate::rag::embeddings::truncate_and_normalize;
 
 #[derive(Debug, Serialize)]
@@ -29,6 +32,7 @@ pub async fn fetch_remote_embeddings(
     model: &str,
     inputs: &[String],
     truncate_dim: usize,
+    allow_private: bool,
 ) -> Result<Vec<Vec<f32>>, AppError> {
     if inputs.is_empty() {
         return Ok(Vec::new());
@@ -40,6 +44,7 @@ pub async fn fetch_remote_embeddings(
         ));
     }
     let url = format!("{trimmed}/embeddings");
+    validate_outbound_url(&url, allow_private)?;
     let mut req = client.post(&url).json(&EmbeddingRequest {
         model,
         input: inputs,
@@ -48,10 +53,12 @@ pub async fn fetch_remote_embeddings(
         req = req.bearer_auth(api_key.trim());
     }
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| AppError::BadRequest(format!("Embedding API error: {e}")))?;
+    let resp = req.send().await.map_err(|e| {
+        AppError::BadRequest(format!(
+            "Embedding API error: {}",
+            sanitize_reqwest_error(e)
+        ))
+    })?;
     if !resp.status().is_success() {
         return Err(AppError::BadRequest(format!(
             "Embedding API returned HTTP {}",
@@ -59,9 +66,8 @@ pub async fn fetch_remote_embeddings(
         )));
     }
 
-    let mut body: EmbeddingResponse = resp
-        .json()
-        .await
+    let raw = read_bounded_text(resp, MAX_EMBED_BODY_BYTES).await?;
+    let mut body: EmbeddingResponse = serde_json::from_str(&raw)
         .map_err(|e| AppError::BadRequest(format!("Invalid embedding API JSON: {e}")))?;
     body.data.sort_by_key(|d| d.index);
     Ok(body

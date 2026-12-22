@@ -165,6 +165,10 @@ pub struct AccessSettings {
     pub max_message_chars: usize,
     pub allowed_origins: Vec<String>,
     pub session_ttl_days: u32,
+    /// Explicit opt-in for connecting sources/remote embeddings to private/loopback IPs (e.g. Ollama on LAN).
+    pub allow_private_urls: bool,
+    /// Reverse proxy IPs permitted to supply `X-Forwarded-For` / `X-Real-IP`.
+    pub trusted_proxies: Vec<String>,
 }
 
 impl Default for AccessSettings {
@@ -177,6 +181,8 @@ impl Default for AccessSettings {
             max_message_chars: 4_000,
             allowed_origins: Vec::new(),
             session_ttl_days: 7,
+            allow_private_urls: false,
+            trusted_proxies: Vec::new(),
         }
     }
 }

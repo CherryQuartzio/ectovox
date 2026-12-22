@@ -2,6 +2,9 @@ use serde::Deserialize;
 
 use crate::config::repo::SourceWithSecret;
 use crate::error::AppError;
+use crate::net::{
+    MAX_SOURCE_BODY_BYTES, read_bounded_text, sanitize_reqwest_error, validate_outbound_url,
+};
 use crate::sources::{SourceDocument, filter};
 
 const ACCEPT_VERSION: &str = "v5.0";
@@ -30,7 +33,7 @@ struct GhostItem {
     #[serde(default)]
     url: String,
     #[serde(default)]
-    plaintext: String,
+    plaintext: Option<String>,
     #[serde(default)]
     published_at: Option<String>,
     #[serde(default)]
@@ -63,6 +66,7 @@ struct GhostCollectionResponse {
 pub async fn fetch_ghost(
     client: &reqwest::Client,
     source: &SourceWithSecret,
+    allow_private: bool,
 ) -> Result<(Vec<SourceDocument>, usize), AppError> {
     let base = source.meta.location.trim().trim_end_matches('/');
     if base.is_empty() || source.api_key.trim().is_empty() {
@@ -70,6 +74,7 @@ pub async fn fetch_ghost(
             "Ghost source requires both URL and Content API key".into(),
         ));
     }
+    validate_outbound_url(base, allow_private)?;
 
     let mut docs = Vec::new();
     let mut excluded = 0usize;
@@ -105,7 +110,7 @@ pub async fn fetch_ghost(
                 external_id: format!("{collection}:{}", item.id),
                 title: item.title,
                 url: item.url,
-                text: item.plaintext,
+                text: item.plaintext.unwrap_or_default(),
                 tags: public_tags,
                 authors: item
                     .authors
@@ -144,7 +149,12 @@ async fn fetch_collection(
             ])
             .send()
             .await
-            .map_err(|e| AppError::BadRequest(format!("Ghost {collection} request error: {e}")))?;
+            .map_err(|e| {
+                AppError::BadRequest(format!(
+                    "Ghost {collection} request error: {}",
+                    sanitize_reqwest_error(e)
+                ))
+            })?;
 
         if !resp.status().is_success() {
             return Err(AppError::BadRequest(format!(
@@ -153,9 +163,8 @@ async fn fetch_collection(
             )));
         }
 
-        let payload: GhostCollectionResponse = resp
-            .json()
-            .await
+        let body = read_bounded_text(resp, MAX_SOURCE_BODY_BYTES).await?;
+        let payload: GhostCollectionResponse = serde_json::from_str(&body)
             .map_err(|e| AppError::BadRequest(format!("Invalid Ghost {collection} JSON: {e}")))?;
 
         let batch = if collection == "posts" {
@@ -163,7 +172,6 @@ async fn fetch_collection(
         } else {
             payload.pages
         };
-        let batch_len = batch.len();
         out.extend(batch);
 
         let has_next = payload
@@ -172,7 +180,7 @@ async fn fetch_collection(
             .and_then(|p| p.next)
             .is_some();
 
-        if !has_next || batch_len < PAGE_LIMIT {
+        if !has_next {
             break;
         }
     }

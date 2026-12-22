@@ -5,7 +5,7 @@ use crate::config::models::TagFilterMode;
 /// Ghost internal tags have names like `#no-ai` and slugs like `hash-no-ai`.
 /// Quartz tags may appear with or without a leading `#` (e.g. `ai-index` or `#ai-index`).
 pub fn normalize_tag(raw: &str) -> String {
-    let trimmed = raw.trim().to_ascii_lowercase();
+    let trimmed = raw.trim().to_lowercase();
     if let Some(rest) = trimmed.strip_prefix("hash-") {
         format!("#{rest}")
     } else {

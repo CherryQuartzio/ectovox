@@ -5,6 +5,10 @@ use serde::Deserialize;
 
 use crate::config::repo::SourceWithSecret;
 use crate::error::AppError;
+use crate::net::{
+    MAX_SOURCE_BODY_BYTES, read_bounded_text, sanitize_reqwest_error, validate_local_quartz_dir,
+    validate_outbound_url,
+};
 use crate::sources::{SourceDocument, filter};
 
 #[derive(Debug, Deserialize)]
@@ -32,30 +36,52 @@ struct QuartzEntry {
 pub async fn fetch_quartz(
     client: &reqwest::Client,
     source: &SourceWithSecret,
+    quartz_root: &Path,
+    allow_private: bool,
 ) -> Result<(Vec<SourceDocument>, usize), AppError> {
-    let raw = if source.meta.fetch_mode == "local" {
-        read_local_index(Path::new(&source.meta.location))?
-    } else {
-        fetch_http_index(client, &source.meta.location).await?
-    };
-
-    let base_url = if source.meta.fetch_mode == "local" {
-        String::new()
-    } else {
-        source
+    if source.meta.ignore_encrypted
+        && source
             .meta
             .location
-            .trim()
-            .trim_end_matches('/')
-            .to_string()
+            .to_ascii_lowercase()
+            .contains("encryptedcontentindex.json")
+    {
+        return Err(AppError::BadRequest(
+            "Refusing to load encryptedContentIndex.json while ignore_encrypted is enabled".into(),
+        ));
+    }
+
+    let raw = if source.meta.fetch_mode == "local" {
+        read_local_index(Path::new(&source.meta.location), quartz_root)?
+    } else {
+        fetch_http_index(client, &source.meta.location, allow_private).await?
     };
 
+    let base_url = derive_public_base_url(source);
     parse_quartz_index(&raw, &base_url, source)
 }
 
-fn read_local_index(dir: &Path) -> Result<String, AppError> {
-    let nested = dir.join("static").join("contentIndex.json");
-    let direct = dir.join("contentIndex.json");
+fn derive_public_base_url(source: &SourceWithSecret) -> String {
+    let explicit = source.meta.public_base_url.trim().trim_end_matches('/');
+    if !explicit.is_empty() {
+        return explicit.to_string();
+    }
+    if source.meta.fetch_mode == "local" {
+        return String::new();
+    }
+    let trimmed = source.meta.location.trim().trim_end_matches('/');
+    for suffix in ["/static/contentIndex.json", "/contentIndex.json"] {
+        if let Some(stripped) = trimmed.strip_suffix(suffix) {
+            return stripped.trim_end_matches('/').to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn read_local_index(dir: &Path, root: &Path) -> Result<String, AppError> {
+    let safe_dir = validate_local_quartz_dir(dir, root)?;
+    let nested = safe_dir.join("static").join("contentIndex.json");
+    let direct = safe_dir.join("contentIndex.json");
     let path = if nested.exists() {
         nested
     } else if direct.exists() {
@@ -63,37 +89,49 @@ fn read_local_index(dir: &Path) -> Result<String, AppError> {
     } else {
         return Err(AppError::BadRequest(format!(
             "No contentIndex.json found under {}",
-            dir.display()
+            safe_dir.display()
         )));
     };
+    let meta = std::fs::metadata(&path)
+        .map_err(|e| AppError::BadRequest(format!("Failed to stat {}: {e}", path.display())))?;
+    if meta.len() as usize > MAX_SOURCE_BODY_BYTES {
+        return Err(AppError::BadRequest(format!(
+            "Local contentIndex.json exceeds {} bytes limit",
+            MAX_SOURCE_BODY_BYTES
+        )));
+    }
     std::fs::read_to_string(&path)
         .map_err(|e| AppError::BadRequest(format!("Failed to read {}: {e}", path.display())))
 }
 
-async fn fetch_http_index(client: &reqwest::Client, location: &str) -> Result<String, AppError> {
+async fn fetch_http_index(
+    client: &reqwest::Client,
+    location: &str,
+    allow_private: bool,
+) -> Result<String, AppError> {
     let trimmed = location.trim().trim_end_matches('/');
     let url = if trimmed.ends_with(".json") {
         trimmed.to_string()
     } else {
         format!("{trimmed}/static/contentIndex.json")
     };
+    validate_outbound_url(&url, allow_private)?;
 
-    let resp = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| AppError::BadRequest(format!("Quartz request error for {url}: {e}")))?;
+    let resp = client.get(&url).send().await.map_err(|e| {
+        AppError::BadRequest(format!(
+            "Quartz request error: {}",
+            sanitize_reqwest_error(e)
+        ))
+    })?;
 
     if !resp.status().is_success() {
         return Err(AppError::BadRequest(format!(
-            "Quartz returned HTTP {} for {url}",
+            "Quartz returned HTTP {}",
             resp.status()
         )));
     }
 
-    resp.text()
-        .await
-        .map_err(|e| AppError::BadRequest(format!("Failed to read Quartz response: {e}")))
+    read_bounded_text(resp, MAX_SOURCE_BODY_BYTES).await
 }
 
 /// Parse Quartz `contentIndex.json` and apply skip/tag filtering rules.
@@ -168,6 +206,7 @@ mod tests {
                 kind: SourceKind::Quartz,
                 enabled: true,
                 location: "https://notes.example.com".into(),
+                public_base_url: String::new(),
                 fetch_mode: "http".into(),
                 has_api_key: false,
                 tag_mode,
