@@ -24,6 +24,10 @@ rusqlite = { version = "0.44", default-features = false, features = ["bundled"] 
 sqlite-vec = "0.1.9"
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+argon2 = "0.6"
+sha2 = "0.11"
+axum-extra = { version = "0.12", features = ["cookie"] }
+arc-swap = "1.9"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
