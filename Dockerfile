@@ -33,6 +33,7 @@ COPY --from=rust-builder /src/target/release/ectovox /usr/local/bin/ectovox
 
 ENV ECTOVOX_BIND=0.0.0.0:8000 \
     ECTOVOX_DATA_DIR=/data \
+    HF_HOME=/data/models \
     RUST_LOG=ectovox=info,tower_http=info
 
 VOLUME ["/data"]
@@ -40,6 +41,6 @@ USER ectovox
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-    CMD ["/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8000 && printf 'GET /health HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3 && grep -q '200 OK' <&3"]
+    CMD ["/bin/bash", "-c", "PORT=${ECTOVOX_BIND##*:}; exec 3<>/dev/tcp/127.0.0.1/${PORT:-8000} && printf 'GET /health HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3 && grep -q '200 OK' <&3"]
 
 ENTRYPOINT ["/usr/local/bin/ectovox"]

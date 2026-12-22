@@ -35,6 +35,6 @@ npm --prefix web run typecheck && npm --prefix web run build
 
 - `GET /health` — liveness check
 - `GET /ready` — index readiness and counts
-- `GET /chat/models` — `{ default, models: [{ id, display_name, context_limit }] }`
-- `POST /chat` — SSE streaming chat endpoint (Phase 4)
-- `POST /admin/refresh` — webhook-triggered re-index (Phase 3)
+- `GET /chat/models` — `{ default, models: ["<id>"], model_details: [{ id, display_name, context_limit }] }`
+- `POST /chat` — SSE streaming chat endpoint (`delta`, `rate_limit`, `done`, `error`)
+- `POST /admin/refresh` — webhook-triggered re-index (`X-Refresh-Secret` header or `?secret=`)
