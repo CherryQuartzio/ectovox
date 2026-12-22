@@ -1,6 +1,7 @@
 mod api;
 mod app;
 mod error;
+mod ui;
 
 use std::net::SocketAddr;
 

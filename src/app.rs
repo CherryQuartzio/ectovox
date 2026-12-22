@@ -1,11 +1,12 @@
 use axum::Router;
 use tower_http::trace::TraceLayer;
 
-use crate::api;
+use crate::{api, ui};
 
 pub fn build_router() -> Router {
     Router::new()
         .merge(api::health::router())
+        .merge(ui::router())
         .layer(TraceLayer::new_for_http())
 }
 
@@ -58,5 +59,40 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["ready"], false);
         assert_eq!(json["chunks"], 0);
+    }
+
+    #[tokio::test]
+    async fn admin_root_serves_embedded_spa() {
+        let app = build_router();
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+        assert!(html.contains("Ectovox Settings"));
+    }
+
+    #[tokio::test]
+    async fn admin_client_route_falls_back_to_index() {
+        let app = build_router();
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/sources")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
     }
 }
