@@ -1,0 +1,446 @@
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::StatusCode,
+    routing::{get, post, put},
+};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use rand::RngExt;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::auth::routes::RequireAdmin;
+use crate::config::models::{
+    AccessSettings, AssistantSettings, EmbeddingSettings, IndexSettings, LlmProvider, SourceKind,
+    TagFilterMode,
+};
+use crate::config::repo::{
+    KEY_ACCESS, KEY_ASSISTANT, KEY_EMBEDDING, KEY_INDEX, ModelRecord, SECRET_EMBEDDING_API_KEY,
+    SECRET_EMBEDDING_HF_TOKEN, SECRET_WEBHOOK_REFRESH, SourceRecord, UpsertModelInput,
+    UpsertSourceInput, delete_model, delete_source, has_stored_secret, list_models, list_sources,
+    load_setting, save_secret, save_setting, upsert_model, upsert_source,
+};
+use crate::error::AppError;
+use crate::state::AppState;
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/chat/models", get(public_models))
+        .route(
+            "/admin/api/settings/assistant",
+            get(get_assistant).put(put_assistant),
+        )
+        .route("/admin/api/settings/index", get(get_index).put(put_index))
+        .route(
+            "/admin/api/settings/embedding",
+            get(get_embedding).put(put_embedding),
+        )
+        .route(
+            "/admin/api/settings/access",
+            get(get_access).put(put_access),
+        )
+        .route(
+            "/admin/api/access/webhook/rotate",
+            post(rotate_webhook_secret),
+        )
+        .route("/admin/api/sources", get(get_sources).post(create_source))
+        .route(
+            "/admin/api/sources/{id}",
+            put(update_source).delete(remove_source),
+        )
+        .route("/admin/api/models", get(get_models).post(create_model))
+        .route(
+            "/admin/api/models/{id}",
+            put(update_model).delete(remove_model),
+        )
+}
+
+#[derive(Debug, Serialize)]
+pub struct PublicModelItem {
+    pub id: String,
+    pub display_name: String,
+    pub context_limit: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PublicModelsResponse {
+    pub default: Option<String>,
+    pub models: Vec<PublicModelItem>,
+}
+
+async fn public_models(
+    State(state): State<AppState>,
+) -> Result<Json<PublicModelsResponse>, AppError> {
+    let all = list_models(&state.db)?;
+    let enabled: Vec<ModelRecord> = all.into_iter().filter(|m| m.enabled).collect();
+    let default = enabled
+        .iter()
+        .find(|m| m.is_default)
+        .or_else(|| enabled.first())
+        .map(|m| m.id.clone());
+
+    let models = enabled
+        .into_iter()
+        .map(|m| PublicModelItem {
+            id: m.id,
+            display_name: m.display_name,
+            context_limit: m.context_limit,
+        })
+        .collect();
+
+    Ok(Json(PublicModelsResponse { default, models }))
+}
+
+async fn get_assistant(
+    _admin: RequireAdmin,
+    State(state): State<AppState>,
+) -> Result<Json<AssistantSettings>, AppError> {
+    Ok(Json(load_setting(&state.db, KEY_ASSISTANT)?))
+}
+
+async fn put_assistant(
+    _admin: RequireAdmin,
+    State(state): State<AppState>,
+    Json(body): Json<AssistantSettings>,
+) -> Result<Json<AssistantSettings>, AppError> {
+    save_setting(&state.db, KEY_ASSISTANT, &body)?;
+    state.reload_config()?;
+    Ok(Json(body))
+}
+
+async fn get_index(
+    _admin: RequireAdmin,
+    State(state): State<AppState>,
+) -> Result<Json<IndexSettings>, AppError> {
+    Ok(Json(load_setting(&state.db, KEY_INDEX)?))
+}
+
+async fn put_index(
+    _admin: RequireAdmin,
+    State(state): State<AppState>,
+    Json(body): Json<IndexSettings>,
+) -> Result<Json<IndexSettings>, AppError> {
+    if body.chunk_size == 0 || body.chunk_overlap >= body.chunk_size {
+        return Err(AppError::BadRequest(
+            "chunk_overlap must be smaller than a non-zero chunk_size".into(),
+        ));
+    }
+    save_setting(&state.db, KEY_INDEX, &body)?;
+    state.reload_config()?;
+    Ok(Json(body))
+}
+
+#[derive(Debug, Serialize)]
+pub struct EmbeddingSettingsResponse {
+    #[serde(flatten)]
+    pub settings: EmbeddingSettings,
+    pub has_hf_token: bool,
+    pub has_api_key: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EmbeddingSettingsUpdate {
+    #[serde(flatten)]
+    pub settings: EmbeddingSettings,
+    /// `None` keeps existing secret; `Some("")` clears it.
+    pub hf_token: Option<String>,
+    pub api_key: Option<String>,
+}
+
+async fn get_embedding(
+    _admin: RequireAdmin,
+    State(state): State<AppState>,
+) -> Result<Json<EmbeddingSettingsResponse>, AppError> {
+    Ok(Json(EmbeddingSettingsResponse {
+        settings: load_setting(&state.db, KEY_EMBEDDING)?,
+        has_hf_token: has_stored_secret(&state.db, SECRET_EMBEDDING_HF_TOKEN)?,
+        has_api_key: has_stored_secret(&state.db, SECRET_EMBEDDING_API_KEY)?,
+    }))
+}
+
+async fn put_embedding(
+    _admin: RequireAdmin,
+    State(state): State<AppState>,
+    Json(body): Json<EmbeddingSettingsUpdate>,
+) -> Result<Json<EmbeddingSettingsResponse>, AppError> {
+    save_setting(&state.db, KEY_EMBEDDING, &body.settings)?;
+    if let Some(tok) = body.hf_token {
+        save_secret(&state.db, &state.secrets, SECRET_EMBEDDING_HF_TOKEN, &tok)?;
+    }
+    if let Some(key) = body.api_key {
+        save_secret(&state.db, &state.secrets, SECRET_EMBEDDING_API_KEY, &key)?;
+    }
+    state.reload_config()?;
+    get_embedding(_admin, State(state)).await
+}
+
+#[derive(Debug, Serialize)]
+pub struct AccessSettingsResponse {
+    #[serde(flatten)]
+    pub settings: AccessSettings,
+    pub has_webhook_secret: bool,
+}
+
+async fn get_access(
+    _admin: RequireAdmin,
+    State(state): State<AppState>,
+) -> Result<Json<AccessSettingsResponse>, AppError> {
+    Ok(Json(AccessSettingsResponse {
+        settings: load_setting(&state.db, KEY_ACCESS)?,
+        has_webhook_secret: has_stored_secret(&state.db, SECRET_WEBHOOK_REFRESH)?,
+    }))
+}
+
+async fn put_access(
+    _admin: RequireAdmin,
+    State(state): State<AppState>,
+    Json(body): Json<AccessSettings>,
+) -> Result<Json<AccessSettingsResponse>, AppError> {
+    save_setting(&state.db, KEY_ACCESS, &body)?;
+    state.reload_config()?;
+    Ok(Json(AccessSettingsResponse {
+        settings: body,
+        has_webhook_secret: has_stored_secret(&state.db, SECRET_WEBHOOK_REFRESH)?,
+    }))
+}
+
+#[derive(Debug, Serialize)]
+pub struct WebhookSecretResponse {
+    pub secret: String,
+}
+
+async fn rotate_webhook_secret(
+    _admin: RequireAdmin,
+    State(state): State<AppState>,
+) -> Result<Json<WebhookSecretResponse>, AppError> {
+    let bytes: [u8; 24] = rand::rng().random();
+    let secret = URL_SAFE_NO_PAD.encode(bytes);
+    save_secret(&state.db, &state.secrets, SECRET_WEBHOOK_REFRESH, &secret)?;
+    Ok(Json(WebhookSecretResponse { secret }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SourcePayload {
+    pub name: String,
+    pub kind: SourceKind,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub location: String,
+    #[serde(default = "default_fetch_mode")]
+    pub fetch_mode: String,
+    pub api_key: Option<String>,
+    #[serde(default = "default_tag_mode")]
+    pub tag_mode: TagFilterMode,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default = "default_true")]
+    pub skip_index_pages: bool,
+    #[serde(default = "default_true")]
+    pub ignore_encrypted: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_fetch_mode() -> String {
+    "http".to_string()
+}
+fn default_tag_mode() -> TagFilterMode {
+    TagFilterMode::Exclude
+}
+
+async fn get_sources(
+    _admin: RequireAdmin,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<SourceRecord>>, AppError> {
+    Ok(Json(list_sources(&state.db)?))
+}
+
+async fn create_source(
+    _admin: RequireAdmin,
+    State(state): State<AppState>,
+    Json(body): Json<SourcePayload>,
+) -> Result<(StatusCode, Json<SourceRecord>), AppError> {
+    if body.name.trim().is_empty() || body.location.trim().is_empty() {
+        return Err(AppError::BadRequest(
+            "name and location are required".into(),
+        ));
+    }
+    let rec = upsert_source(
+        &state.db,
+        &state.secrets,
+        UpsertSourceInput {
+            id: Uuid::new_v4().to_string(),
+            name: body.name.trim().to_string(),
+            kind: body.kind,
+            enabled: body.enabled,
+            location: body.location.trim().to_string(),
+            fetch_mode: body.fetch_mode,
+            api_key: body.api_key,
+            tag_mode: body.tag_mode,
+            tags: body.tags,
+            skip_index_pages: body.skip_index_pages,
+            ignore_encrypted: body.ignore_encrypted,
+        },
+    )?;
+    Ok((StatusCode::CREATED, Json(rec)))
+}
+
+async fn update_source(
+    _admin: RequireAdmin,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<SourcePayload>,
+) -> Result<Json<SourceRecord>, AppError> {
+    let rec = upsert_source(
+        &state.db,
+        &state.secrets,
+        UpsertSourceInput {
+            id,
+            name: body.name.trim().to_string(),
+            kind: body.kind,
+            enabled: body.enabled,
+            location: body.location.trim().to_string(),
+            fetch_mode: body.fetch_mode,
+            api_key: body.api_key,
+            tag_mode: body.tag_mode,
+            tags: body.tags,
+            skip_index_pages: body.skip_index_pages,
+            ignore_encrypted: body.ignore_encrypted,
+        },
+    )?;
+    Ok(Json(rec))
+}
+
+async fn remove_source(
+    _admin: RequireAdmin,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, AppError> {
+    if delete_source(&state.db, &id)? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(AppError::NotFound(format!("source {id}")))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ModelPayload {
+    pub id: Option<String>,
+    pub display_name: String,
+    pub model_id: String,
+    pub provider: LlmProvider,
+    #[serde(default)]
+    pub base_url: String,
+    pub api_key: Option<String>,
+    #[serde(default = "default_ctx_limit")]
+    pub context_limit: usize,
+    #[serde(default)]
+    pub reasoning_effort: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub sort_order: i32,
+}
+
+fn default_ctx_limit() -> usize {
+    8_192
+}
+
+fn slugify(input: &str) -> String {
+    let mut out = String::new();
+    for ch in input.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_end_matches('-').to_string();
+    if trimmed.is_empty() {
+        Uuid::new_v4().to_string()
+    } else {
+        trimmed
+    }
+}
+
+async fn get_models(
+    _admin: RequireAdmin,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<ModelRecord>>, AppError> {
+    Ok(Json(list_models(&state.db)?))
+}
+
+async fn create_model(
+    _admin: RequireAdmin,
+    State(state): State<AppState>,
+    Json(body): Json<ModelPayload>,
+) -> Result<(StatusCode, Json<ModelRecord>), AppError> {
+    if body.display_name.trim().is_empty() || body.model_id.trim().is_empty() {
+        return Err(AppError::BadRequest(
+            "display_name and model_id are required".into(),
+        ));
+    }
+    let id = body
+        .id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| slugify(&body.display_name));
+    let rec = upsert_model(
+        &state.db,
+        &state.secrets,
+        UpsertModelInput {
+            id,
+            display_name: body.display_name.trim().to_string(),
+            model_id: body.model_id.trim().to_string(),
+            provider: body.provider,
+            base_url: body.base_url.trim().to_string(),
+            api_key: body.api_key,
+            context_limit: body.context_limit.max(512),
+            reasoning_effort: body.reasoning_effort.trim().to_string(),
+            enabled: body.enabled,
+            is_default: body.is_default,
+            sort_order: body.sort_order,
+        },
+    )?;
+    Ok((StatusCode::CREATED, Json(rec)))
+}
+
+async fn update_model(
+    _admin: RequireAdmin,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<ModelPayload>,
+) -> Result<Json<ModelRecord>, AppError> {
+    let rec = upsert_model(
+        &state.db,
+        &state.secrets,
+        UpsertModelInput {
+            id,
+            display_name: body.display_name.trim().to_string(),
+            model_id: body.model_id.trim().to_string(),
+            provider: body.provider,
+            base_url: body.base_url.trim().to_string(),
+            api_key: body.api_key,
+            context_limit: body.context_limit.max(512),
+            reasoning_effort: body.reasoning_effort.trim().to_string(),
+            enabled: body.enabled,
+            is_default: body.is_default,
+            sort_order: body.sort_order,
+        },
+    )?;
+    Ok(Json(rec))
+}
+
+async fn remove_model(
+    _admin: RequireAdmin,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, AppError> {
+    if delete_model(&state.db, &id)? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(AppError::NotFound(format!("model {id}")))
+    }
+}

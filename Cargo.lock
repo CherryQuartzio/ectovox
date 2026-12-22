@@ -425,6 +425,7 @@ dependencies = [
  "sha2",
  "sqlite-vec",
  "thiserror",
+ "time",
  "tokio",
  "tower",
  "tower-http",

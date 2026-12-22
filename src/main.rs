@@ -5,11 +5,15 @@ mod config;
 mod crypto;
 mod error;
 mod sources;
+mod state;
 mod ui;
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
+
+use crate::{config::db::Database, crypto::SecretBox, state::AppState};
 
 #[tokio::main]
 async fn main() {
@@ -23,17 +27,31 @@ async fn main() {
         .with(tracing_subscriber::fmt::layer())
         .init();
 
+    let data_dir =
+        PathBuf::from(std::env::var("ECTOVOX_DATA_DIR").unwrap_or_else(|_| "./data".to_string()));
+    let db_path = data_dir.join("ectovox.db");
+    let db = Database::open(&db_path).expect("failed to initialize SQLite database");
+    let secrets =
+        SecretBox::load_or_create(&data_dir).expect("failed to load or generate master key");
+
+    let initial_pw = std::env::var("ECTOVOX_ADMIN_PASSWORD").unwrap_or_default();
+    if let Err(err) = auth::bootstrap_admin_password(&db, &initial_pw) {
+        tracing::warn!(error = %err, "no admin password configured yet; set ECTOVOX_ADMIN_PASSWORD on first boot");
+    }
+
+    let state = AppState::new(db, secrets, data_dir).expect("failed to initialize app state");
+
     let bind_addr: SocketAddr = std::env::var("ECTOVOX_BIND")
         .unwrap_or_else(|_| "0.0.0.0:8000".to_string())
         .parse()
         .expect("ECTOVOX_BIND must be a valid socket address (e.g. 0.0.0.0:8000)");
 
-    let app = app::build_router();
+    let app = app::build_router(state);
     let listener = tokio::net::TcpListener::bind(bind_addr)
         .await
         .expect("failed to bind TCP listener");
 
-    tracing::info!(%bind_addr, "ectovox listening");
+    tracing::info!(%bind_addr, db = %db_path.display(), "ectovox listening");
 
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())

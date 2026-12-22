@@ -1,3 +1,5 @@
+pub mod routes;
+
 use argon2::{
     Argon2,
     password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
