@@ -1,5 +1,6 @@
 mod api;
 mod app;
+mod crypto;
 mod error;
 mod ui;
 
