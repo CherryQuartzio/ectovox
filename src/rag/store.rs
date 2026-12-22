@@ -1,11 +1,11 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
 use crate::config::db::{Database, recreate_vec_table};
-use crate::config::repo::{IndexMeta, KEY_INDEX_META, load_setting, save_setting};
+use crate::config::repo::{IndexMeta, KEY_INDEX_META};
 use crate::error::AppError;
 use crate::rag::chunker::DocumentChunk;
 use crate::rag::embeddings::vec_to_le_bytes;
@@ -31,19 +31,8 @@ pub struct IndexStats {
     pub excluded: usize,
 }
 
-/// Remove all persisted index rows (documents, chunks, FTS5, `sqlite-vec`) for one source.
-pub fn purge_source_index(db: &Database, source_id: &str) -> Result<(), AppError> {
-    db.with_conn_mut(|conn| {
-        let tx = conn
-            .transaction()
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        delete_source_rows(&tx, source_id)?;
-        tx.commit().map_err(|e| AppError::Internal(e.to_string()))?;
-        Ok(())
-    })
-}
-
-fn delete_source_rows(conn: &Connection, source_id: &str) -> Result<(), AppError> {
+/// Remove all persisted index rows (documents, chunks, FTS5, `sqlite-vec`) inside an active tx.
+pub fn delete_source_rows(conn: &Connection, source_id: &str) -> Result<(), AppError> {
     let has_vec: bool = conn
         .query_row(
             "SELECT count(*) > 0 FROM sqlite_master WHERE name = 'chunks_vec'",
@@ -78,13 +67,39 @@ fn delete_source_rows(conn: &Connection, source_id: &str) -> Result<(), AppError
     Ok(())
 }
 
-/// Atomically swap index rows for the given sources inside a single SQLite transaction.
+/// Delete a source and all of its index rows (`chunks_vec`, `chunks_fts`, `chunks`, `documents`)
+/// in a single atomic SQLite transaction.
+pub fn delete_source_atomic(db: &Database, source_id: &str) -> Result<bool, AppError> {
+    db.with_conn_mut(|conn| {
+        let tx = conn
+            .transaction()
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        delete_source_rows(&tx, source_id)?;
+        let changed = tx
+            .execute("DELETE FROM sources WHERE id = ?1", params![source_id])
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        tx.commit().map_err(|e| AppError::Internal(e.to_string()))?;
+        Ok(changed > 0)
+    })
+}
+
+/// Purge all index rows for a disabled source inside a single transaction.
+pub fn purge_source_index(db: &Database, source_id: &str) -> Result<(), AppError> {
+    db.with_conn_mut(|conn| {
+        let tx = conn
+            .transaction()
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        delete_source_rows(&tx, source_id)?;
+        tx.commit().map_err(|e| AppError::Internal(e.to_string()))?;
+        Ok(())
+    })
+}
+
+/// Atomically swap index rows and `index_meta` inside a single SQLite transaction.
 ///
-/// - When `full_vec_reset` is `true` (embedding model/dimension changed), `chunks_vec` is
-///   dropped and recreated *inside* the transaction and all tables are refreshed.
-/// - Otherwise only `replace_source_ids` are replaced so temporarily failing sources keep their
-///   previously indexed documents intact.
-/// - Any document whose `source_id` no longer exists (deleted mid-rebuild) is safely skipped.
+/// - Filters `sources` on `enabled = 1` so concurrent disables/deletes cannot be resurrected.
+/// - Deduplicates documents by `(source_id, external_id)` so Ghost pagination shifts cannot abort.
+/// - Writes `KEY_INDEX_META` inside the same transaction so fingerprint and `chunks_vec` never drift.
 pub fn replace_index_partial(
     db: &Database,
     replace_source_ids: &[String],
@@ -115,11 +130,11 @@ pub fn replace_index_partial(
             .transaction()
             .map_err(|e| AppError::Internal(e.to_string()))?;
 
-        // Check which sources still exist so a concurrent delete can't abort the commit via FK.
+        // Check only *enabled* sources so a disabled/deleted source mid-rebuild stays purged.
         let mut live_sources = HashSet::new();
         {
             let mut stmt = tx
-                .prepare("SELECT id FROM sources")
+                .prepare("SELECT id FROM sources WHERE enabled = 1")
                 .map_err(|e| AppError::Internal(e.to_string()))?;
             let iter = stmt
                 .query_map([], |r| r.get::<_, String>(0))
@@ -174,6 +189,10 @@ pub fn replace_index_partial(
                 continue;
             }
             let doc_id = format!("{}:{}", doc.source_id, doc.external_id);
+            if !inserted_docs.insert(doc_id.clone()) {
+                // Skip duplicate external IDs (e.g. Ghost pagination shift).
+                continue;
+            }
             let count = chunk_counts.get(&doc_id).copied().unwrap_or(0);
             let tags_json = serde_json::to_string(&doc.tags).unwrap_or_else(|_| "[]".into());
             tx.execute(
@@ -191,11 +210,14 @@ pub fn replace_index_partial(
                 ],
             )
             .map_err(|e| AppError::Internal(e.to_string()))?;
-            inserted_docs.insert(doc_id);
         }
 
+        let mut inserted_chunks = HashSet::new();
         for (chunk, vec) in chunks.iter().zip(vectors.iter()) {
             if !inserted_docs.contains(&chunk.document_id) {
+                continue;
+            }
+            if !inserted_chunks.insert(chunk.chunk_id.clone()) {
                 continue;
             }
             let meta_json = serde_json::json!({
@@ -237,23 +259,41 @@ pub fn replace_index_partial(
             }
         }
 
+        // Persist `index_meta` inside the exact same transaction as the table swap.
+        let prev_meta: IndexMeta = tx
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = ?1",
+                params![KEY_INDEX_META],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+
+        let meta = IndexMeta {
+            embedding_fingerprint: if !embedding_fingerprint.is_empty() {
+                embedding_fingerprint.to_string()
+            } else {
+                prev_meta.embedding_fingerprint
+            },
+            dim: if dim > 0 { dim } else { prev_meta.dim },
+            last_rebuild_at: Some(now.clone()),
+        };
+        let meta_json =
+            serde_json::to_string(&meta).map_err(|e| AppError::Internal(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO settings (key, value_json, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+            params![KEY_INDEX_META, meta_json, now],
+        )
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+
         tx.commit()
             .map_err(|e| AppError::Internal(e.to_string()))?;
         Ok(())
     })?;
-
-    if full_vec_reset || !embedding_fingerprint.is_empty() {
-        let mut meta: IndexMeta = load_setting(db, KEY_INDEX_META).unwrap_or_default();
-        if !embedding_fingerprint.is_empty() {
-            meta.embedding_fingerprint = embedding_fingerprint.to_string();
-        }
-        if dim > 0 {
-            meta.dim = dim;
-        }
-        meta.last_rebuild_at = Some(now);
-        meta.last_rebuild_error = None;
-        let _ = save_setting(db, KEY_INDEX_META, &meta);
-    }
 
     get_index_stats(db)
 }
@@ -269,7 +309,7 @@ pub fn replace_index(
 }
 
 pub fn get_index_stats(db: &Database) -> Result<IndexStats, AppError> {
-    db.with_conn(|conn| {
+    db.with_read_conn(|conn| {
         let docs: i64 = conn
             .query_row("SELECT count(*) FROM documents", [], |r| r.get(0))
             .map_err(|e| AppError::Internal(e.to_string()))?;
@@ -294,12 +334,13 @@ pub fn get_index_stats(db: &Database) -> Result<IndexStats, AppError> {
 }
 
 /// Hybrid vector (`sqlite-vec`) + keyword (`FTS5`) search fused with Reciprocal Rank Fusion (RRF).
-/// Skips vector matching when the active embedder's fingerprint disagrees with the stored index so
-/// incompatible vector spaces (even with identical dimensions) never return garbage hits.
-pub fn search_hybrid(
+/// Verifies `expected_fingerprint` inside the **same** read snapshot as the vector query so a
+/// concurrent rebuild swapping models can never mix vector spaces.
+pub fn search_hybrid_checked(
     db: &Database,
     query_text: &str,
     query_vec: &[f32],
+    expected_fingerprint: Option<&str>,
     top_k: usize,
     use_fts: bool,
 ) -> Result<Vec<SearchHit>, AppError> {
@@ -307,7 +348,7 @@ pub fn search_hybrid(
     let candidate_k = k.saturating_mul(4).clamp(16, 1024);
     const RRF_K: f64 = 60.0;
 
-    db.with_conn(|conn| {
+    db.with_read_conn(|conn| {
         let has_vec: bool = conn
             .query_row(
                 "SELECT count(*) > 0 FROM sqlite_master WHERE name = 'chunks_vec'",
@@ -316,9 +357,29 @@ pub fn search_hybrid(
             )
             .unwrap_or(false);
 
-        let mut scores: HashMap<String, f64> = HashMap::new();
+        let fp_matches = match expected_fingerprint {
+            None => true,
+            Some(fp) => {
+                let stored: Option<String> = conn
+                    .query_row(
+                        "SELECT value_json FROM settings WHERE key = ?1",
+                        params![KEY_INDEX_META],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .and_then(|s| serde_json::from_str::<IndexMeta>(&s).ok())
+                    .map(|m| m.embedding_fingerprint);
+                stored.is_some_and(|s| s.is_empty() || s == fp)
+            }
+        };
 
-        if has_vec && !query_vec.is_empty() {
+        let mut scores: HashMap<String, f64> = HashMap::new();
+        let mut used_vec = false;
+
+        if has_vec && fp_matches && !query_vec.is_empty() {
+            used_vec = true;
             let qbytes = vec_to_le_bytes(query_vec);
             let mut stmt = conn
                 .prepare(
@@ -347,8 +408,7 @@ pub fn search_hybrid(
             }
         }
 
-        if use_fts && !query_text.trim().is_empty() {
-            // Quote terms safely for FTS5 MATCH so punctuation never throws syntax errors.
+        if (use_fts || !used_vec) && !query_text.trim().is_empty() {
             let safe_query: String = query_text
                 .split_whitespace()
                 .map(|w| w.replace('"', ""))
@@ -418,6 +478,17 @@ pub fn search_hybrid(
         }
         Ok(hits)
     })
+}
+
+#[cfg(test)]
+pub fn search_hybrid(
+    db: &Database,
+    query_text: &str,
+    query_vec: &[f32],
+    top_k: usize,
+    use_fts: bool,
+) -> Result<Vec<SearchHit>, AppError> {
+    search_hybrid_checked(db, query_text, query_vec, None, top_k, use_fts)
 }
 
 #[cfg(test)]

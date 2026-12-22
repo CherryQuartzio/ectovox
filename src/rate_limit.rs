@@ -5,8 +5,59 @@ use std::time::{Duration, Instant};
 
 use axum::http::HeaderMap;
 
+/// Parse a trusted proxy entry as an exact IP address or CIDR prefix (e.g. `172.16.0.0/12`).
+pub fn parse_ip_or_cidr(raw: &str) -> Option<(IpAddr, u8)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
+        let ip: IpAddr = ip_part.trim().parse().ok()?;
+        let max_bits = if ip.is_ipv4() { 32 } else { 128 };
+        let prefix: u8 = prefix_part.trim().parse().ok()?;
+        if prefix <= max_bits {
+            Some((ip, prefix))
+        } else {
+            None
+        }
+    } else {
+        let ip: IpAddr = trimmed.parse().ok()?;
+        let prefix = if ip.is_ipv4() { 32 } else { 128 };
+        Some((ip, prefix))
+    }
+}
+
+fn ip_matches_cidr(ip: IpAddr, net: IpAddr, prefix: u8) -> bool {
+    match (ip, net) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => {
+            if prefix == 0 {
+                return true;
+            }
+            let mask = u32::MAX << (32 - prefix);
+            (u32::from(a) & mask) == (u32::from(b) & mask)
+        }
+        (IpAddr::V6(a), IpAddr::V6(b)) => {
+            if prefix == 0 {
+                return true;
+            }
+            let mask = u128::MAX << (128 - prefix);
+            (u128::from(a) & mask) == (u128::from(b) & mask)
+        }
+        _ => false,
+    }
+}
+
+fn is_trusted_proxy(ip: IpAddr, trusted_proxies: &[String]) -> bool {
+    trusted_proxies.iter().any(|entry| {
+        parse_ip_or_cidr(entry).is_some_and(|(net, prefix)| ip_matches_cidr(ip, net, prefix))
+    })
+}
+
 /// Extract the client IP while only trusting forwarded headers from explicitly
 /// configured reverse proxies (`trusted_proxies`).
+///
+/// Walks combined `X-Forwarded-For` values from **right to left**, skipping trusted proxies,
+/// so client-supplied leftmost spoofed entries are never trusted (e.g. nginx `$proxy_add_x_forwarded_for`).
 pub fn resolve_client_ip(
     peer_ip: Option<IpAddr>,
     headers: &HeaderMap,
@@ -15,26 +66,34 @@ pub fn resolve_client_ip(
     let fallback = IpAddr::from([127, 0, 0, 1]);
     let peer = peer_ip.unwrap_or(fallback);
 
-    let peer_is_trusted = !trusted_proxies.is_empty()
-        && trusted_proxies.iter().any(|entry| {
-            entry
-                .trim()
-                .parse::<IpAddr>()
-                .is_ok_and(|trusted| trusted == peer)
-        });
+    if trusted_proxies.is_empty() || !is_trusted_proxy(peer, trusted_proxies) {
+        return peer;
+    }
 
-    if peer_is_trusted {
-        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
-            && let Some(first) = xff.split(',').next()
-            && let Ok(ip) = first.trim().parse::<IpAddr>()
-        {
-            return ip;
+    let mut chain: Vec<IpAddr> = Vec::new();
+    for header_val in headers.get_all("x-forwarded-for") {
+        if let Ok(text) = header_val.to_str() {
+            for part in text.split(',') {
+                if let Ok(ip) = part.trim().parse::<IpAddr>() {
+                    chain.push(ip);
+                }
+            }
         }
-        if let Some(real_ip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok())
-            && let Ok(ip) = real_ip.trim().parse::<IpAddr>()
-        {
-            return ip;
+    }
+
+    if !chain.is_empty() {
+        for ip in chain.into_iter().rev() {
+            if !is_trusted_proxy(ip, trusted_proxies) {
+                return ip;
+            }
         }
+        return peer;
+    }
+
+    if let Some(real_ip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok())
+        && let Ok(ip) = real_ip.trim().parse::<IpAddr>()
+    {
+        return ip;
     }
 
     peer
@@ -54,48 +113,107 @@ pub struct DynamicRateLimiter {
 }
 
 impl DynamicRateLimiter {
-    /// Returns `Ok(())` if the request is allowed, or `Err(retry_after_secs)` if limited.
+    /// Check and consume one quota slot (`Ok(())` or `Err(retry_after_secs)`).
     pub fn check(&self, ip: IpAddr, per_min: u32, per_day: u32) -> Result<(), u64> {
+        self.check_window(
+            &self.min_buckets,
+            ip,
+            per_min,
+            Duration::from_secs(60),
+            true,
+        )?;
+        self.check_window(
+            &self.day_buckets,
+            ip,
+            per_day,
+            Duration::from_secs(86_400),
+            true,
+        )?;
+        Ok(())
+    }
+
+    /// Check whether an IP is currently blocked due to failed attempts (without consuming a slot).
+    pub fn check_failures(&self, ip: IpAddr, per_min: u32, per_15min: u32) -> Result<(), u64> {
+        self.check_window(
+            &self.min_buckets,
+            ip,
+            per_min,
+            Duration::from_secs(60),
+            false,
+        )?;
+        self.check_window(
+            &self.day_buckets,
+            ip,
+            per_15min,
+            Duration::from_secs(900),
+            false,
+        )?;
+        Ok(())
+    }
+
+    /// Record a failed login attempt against the IP.
+    pub fn record_failure(&self, ip: IpAddr) {
         let now = Instant::now();
-
-        if per_min > 0 {
-            let mut map = self.min_buckets.lock().unwrap_or_else(|e| e.into_inner());
-            prune_if_large(&mut map, now, Duration::from_secs(60));
+        for (map_arc, window) in [
+            (&self.min_buckets, Duration::from_secs(60)),
+            (&self.day_buckets, Duration::from_secs(900)),
+        ] {
+            let mut map = map_arc.lock().unwrap_or_else(|e| e.into_inner());
+            prune_if_large(&mut map, now, window);
             let entry = map.entry(ip).or_insert(WindowEntry {
                 count: 0,
                 window_start: now,
             });
-            let elapsed = now.duration_since(entry.window_start);
-            if elapsed >= Duration::from_secs(60) {
+            if now.duration_since(entry.window_start) >= window {
                 entry.count = 0;
                 entry.window_start = now;
             }
-            if entry.count >= per_min {
-                let remaining = Duration::from_secs(60).saturating_sub(elapsed);
-                return Err(remaining.as_secs().max(1));
-            }
+            entry.count = entry.count.saturating_add(1);
+        }
+    }
+
+    /// Clear recorded failures after a successful login.
+    pub fn clear_failures(&self, ip: IpAddr) {
+        self.min_buckets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&ip);
+        self.day_buckets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&ip);
+    }
+
+    fn check_window(
+        &self,
+        map_arc: &Arc<Mutex<HashMap<IpAddr, WindowEntry>>>,
+        ip: IpAddr,
+        limit: u32,
+        window: Duration,
+        consume: bool,
+    ) -> Result<(), u64> {
+        if limit == 0 {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let mut map = map_arc.lock().unwrap_or_else(|e| e.into_inner());
+        prune_if_large(&mut map, now, window);
+        let entry = map.entry(ip).or_insert(WindowEntry {
+            count: 0,
+            window_start: now,
+        });
+        let elapsed = now.duration_since(entry.window_start);
+        if elapsed >= window {
+            entry.count = 0;
+            entry.window_start = now;
+        }
+        if entry.count >= limit {
+            let remaining = window.saturating_sub(elapsed);
+            return Err(remaining.as_secs().max(1));
+        }
+        if consume {
             entry.count += 1;
         }
-
-        if per_day > 0 {
-            let mut map = self.day_buckets.lock().unwrap_or_else(|e| e.into_inner());
-            prune_if_large(&mut map, now, Duration::from_secs(86_400));
-            let entry = map.entry(ip).or_insert(WindowEntry {
-                count: 0,
-                window_start: now,
-            });
-            let elapsed = now.duration_since(entry.window_start);
-            if elapsed >= Duration::from_secs(86_400) {
-                entry.count = 0;
-                entry.window_start = now;
-            }
-            if entry.count >= per_day {
-                let remaining = Duration::from_secs(86_400).saturating_sub(elapsed);
-                return Err(remaining.as_secs().max(1));
-            }
-            entry.count += 1;
-        }
-
         Ok(())
     }
 }
@@ -112,14 +230,18 @@ mod tests {
     use axum::http::HeaderValue;
 
     #[test]
-    fn ignores_spoofed_xff_from_untrusted_peer() {
+    fn walks_xff_right_to_left_and_supports_cidr() {
         let mut headers = HeaderMap::new();
-        headers.insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4"));
-        let peer = IpAddr::from([10, 0, 0, 5]);
+        // Attacker spoofed "1.1.1.1", proxy appended real client "203.0.113.9".
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.1.1.1, 203.0.113.9"),
+        );
+        let peer = IpAddr::from([172, 17, 0, 2]);
         assert_eq!(resolve_client_ip(Some(peer), &headers, &[]), peer);
         assert_eq!(
-            resolve_client_ip(Some(peer), &headers, &["10.0.0.5".into()]),
-            IpAddr::from([1, 2, 3, 4])
+            resolve_client_ip(Some(peer), &headers, &["172.17.0.0/16".into()]),
+            IpAddr::from([203, 0, 113, 9])
         );
     }
 
@@ -130,5 +252,16 @@ mod tests {
         assert!(lim.check(ip, 2, 3).is_ok());
         assert!(lim.check(ip, 2, 3).is_ok());
         assert!(lim.check(ip, 2, 3).is_err());
+    }
+
+    #[test]
+    fn failure_only_login_limiter_clears_on_success() {
+        let lim = DynamicRateLimiter::default();
+        let ip = IpAddr::from([198, 51, 100, 7]);
+        lim.record_failure(ip);
+        lim.record_failure(ip);
+        assert!(lim.check_failures(ip, 2, 10).is_err());
+        lim.clear_failures(ip);
+        assert!(lim.check_failures(ip, 2, 10).is_ok());
     }
 }

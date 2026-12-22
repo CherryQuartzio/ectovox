@@ -136,9 +136,7 @@ impl ActiveEmbedder {
     }
 }
 
-/// Stable fingerprint for an embedding configuration so switching models (even with matching
-/// vector dimensions like BGE-M3 and Qwen3-0.6B at 1024-d) triggers a safe rebuild and prevents
-/// mixing incompatible vector spaces.
+/// Stable fingerprint for vector-space compatibility (triggers re-index only when vectors change).
 pub fn embedding_fingerprint(settings: &EmbeddingSettings) -> String {
     format!(
         "{}|{}|{}|{}|{}|{}|{}|{}",
@@ -150,6 +148,29 @@ pub fn embedding_fingerprint(settings: &EmbeddingSettings) -> String {
         settings.truncate_dim,
         settings.query_prompt,
         settings.document_prompt,
+    )
+}
+
+/// Runtime cache key covering credentials, network policy, and CPU threads so updating them
+/// invalidates the cached embedder immediately without forcing a full index wipe.
+pub fn embedder_runtime_key(
+    settings: &EmbeddingSettings,
+    api_key: &str,
+    hf_token: &str,
+    allow_private: bool,
+) -> String {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(api_key.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(hf_token.as_bytes());
+    let cred_hash = URL_SAFE_NO_PAD.encode(hasher.finalize());
+    format!(
+        "{}|{}|{}|{cred_hash}",
+        embedding_fingerprint(settings),
+        allow_private,
+        settings.cpu_threads
     )
 }
 

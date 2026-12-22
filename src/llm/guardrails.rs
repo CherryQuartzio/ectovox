@@ -1,10 +1,15 @@
+use std::time::Duration;
+
 use crate::config::repo::{
-    IndexMeta, KEY_INDEX_META, ModelWithSecret, get_model_with_secret, load_setting, save_setting,
+    KEY_CLASSIFIER_ERROR, ModelWithSecret, get_model_with_secret, save_setting,
 };
 use crate::llm::{
-    budget::add_tokens_today, budget::estimate_tokens, build_completion_request, complete_text,
+    budget::{add_tokens_today, estimate_tokens},
+    build_completion_request, complete_text,
 };
 use crate::state::AppState;
+
+const CLASSIFIER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Lightweight heuristic pre-filter to reject obvious prompt-injection or secret-extraction attempts
 /// before spending tokens on the optional LLM classifier or retrieval.
@@ -40,7 +45,7 @@ pub fn heuristic_check(message: &str) -> bool {
 
 /// Hybrid topic guardrail:
 /// 1. Fast heuristic check across **all** user messages (prevents forged-history bypasses)
-/// 2. Optional small classifier model selected in Assistant & Guardrails settings
+/// 2. Optional small classifier model selected in Assistant & Guardrails settings (10s timeout)
 pub async fn is_message_allowed(state: &AppState, user_messages: &[String]) -> bool {
     let cfg = state.current_config();
     if !cfg.assistant.guardrails_enabled {
@@ -84,31 +89,32 @@ pub async fn is_message_allowed(state: &AppState, user_messages: &[String]) -> b
         cfg.assistant.site_name, cfg.assistant.author_name
     );
     let history = vec![("user".to_string(), latest.clone())];
-    // Never inject `reasoning_effort` into the classifier call (avoids HTTP 400 on Anthropic/non-reasoning models).
+    // Never inject `reasoning_effort` into the classifier call.
     let req = build_completion_request(&sys, &history, Some(0.0), Some(8), "", false, false);
     let est_in = estimate_tokens(&sys) + estimate_tokens(latest);
 
-    match complete_text(&model, req).await {
-        Ok(reply) => {
+    match tokio::time::timeout(CLASSIFIER_TIMEOUT, complete_text(&model, req)).await {
+        Ok(Ok(reply)) => {
             let _ = add_tokens_today(&state.db, est_in + estimate_tokens(&reply));
             set_classifier_error(state, None);
             !reply.trim().to_ascii_uppercase().starts_with("NO")
         }
-        // Fail open on classifier outage so transient errors don't block visitors, but surface error in admin stats.
-        Err(err) => {
+        Ok(Err(err)) => {
             tracing::warn!(error = %err, "guardrail classifier failed; allowing message");
             set_classifier_error(state, Some(err.to_string()));
+            true
+        }
+        Err(_) => {
+            tracing::warn!("guardrail classifier timed out after 10s; allowing message");
+            set_classifier_error(state, Some("classifier timed out after 10s".into()));
             true
         }
     }
 }
 
 fn set_classifier_error(state: &AppState, err: Option<String>) {
-    let mut meta: IndexMeta = load_setting(&state.db, KEY_INDEX_META).unwrap_or_default();
-    if meta.last_classifier_error != err {
-        meta.last_classifier_error = err;
-        let _ = save_setting(&state.db, KEY_INDEX_META, &meta);
-    }
+    let val = err.unwrap_or_default();
+    let _ = save_setting(&state.db, KEY_CLASSIFIER_ERROR, &val);
 }
 
 #[cfg(test)]

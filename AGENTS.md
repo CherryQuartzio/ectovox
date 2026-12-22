@@ -15,4 +15,4 @@ Ectovox is a configurable, headless RAG server written in Rust (`axum` + `rig-co
 - Reuse established crates/packages before writing custom implementations for non-trivial logic.
 - Store all secrets (LLM API keys, Ghost Content API keys, HF tokens, webhook secrets) encrypted at rest via `crate::crypto` (AES-256-GCM) and never return raw secrets from public or admin `GET` endpoints.
 - Follow the `College Debt` light (`#f0efed`/`#ffffff`/`#0e7490`) and Onyx dark (`#131416`/`#1c1e22`/`#22d3ee`) design tokens in `web/src/styles/tokens.css` (Inter + monospace only, no Minecraft fonts).
-- Keep the public SSE contract compatible with `solorium` (`GET /chat/models` returning `{ default, models: [{ id, display_name, context_limit }] }`, and `POST /chat` emitting `delta`, `rate_limit`, `done`, `error`).
+- Keep the public SSE contract compatible with `solorium` (`GET /chat/models` returning `{ default, models: ["<id>"], model_details: [{ id, display_name, context_limit }] }`, and `POST /chat` emitting `delta`, `rate_limit`, `done`, `error`).

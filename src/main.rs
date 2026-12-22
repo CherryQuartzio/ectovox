@@ -44,6 +44,7 @@ async fn main() {
     }
 
     let state = AppState::new(db, secrets, data_dir).expect("failed to initialize app state");
+    rag::scheduler::spawn_embedder_warmup(state.clone());
     rag::scheduler::spawn_periodic_loop(state.clone());
 
     let bind_addr: SocketAddr = std::env::var("ECTOVOX_BIND")

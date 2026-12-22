@@ -17,15 +17,17 @@ use crate::config::models::{
     TagFilterMode,
 };
 use crate::config::repo::{
-    IndexMeta, KEY_ACCESS, KEY_ASSISTANT, KEY_EMBEDDING, KEY_INDEX, KEY_INDEX_META, ModelRecord,
-    SECRET_EMBEDDING_API_KEY, SECRET_EMBEDDING_HF_TOKEN, SECRET_WEBHOOK_REFRESH, SourceRecord,
-    UpsertModelInput, UpsertSourceInput, delete_model, delete_source, endpoint_changed,
-    get_model_with_secret, get_source_with_secret, has_stored_secret, list_models, list_sources,
-    load_secret, load_setting, save_secret, save_setting, upsert_model, upsert_source,
+    KEY_ACCESS, KEY_ASSISTANT, KEY_CLASSIFIER_ERROR, KEY_EMBEDDING, KEY_INDEX, KEY_INDEX_ERROR,
+    ModelRecord, SECRET_EMBEDDING_API_KEY, SECRET_EMBEDDING_HF_TOKEN, SECRET_WEBHOOK_REFRESH,
+    SourceRecord, UpsertModelInput, UpsertSourceInput, delete_model, endpoint_changed,
+    get_model_meta, get_source_meta, get_source_with_secret, has_stored_secret, list_models,
+    list_sources, load_secret, load_setting, save_secret, save_setting, upsert_model,
+    upsert_source,
 };
 use crate::error::AppError;
-use crate::net::allowed_quartz_root;
-use crate::rag::store::{get_index_stats, purge_source_index};
+use crate::net::{allowed_quartz_root, validate_outbound_url};
+use crate::rag::store::{delete_source_atomic, get_index_stats, purge_source_index};
+use crate::rate_limit::parse_ip_or_cidr;
 use crate::sources;
 use crate::state::AppState;
 
@@ -189,14 +191,17 @@ async fn put_embedding(
     Json(body): Json<EmbeddingSettingsUpdate>,
 ) -> Result<Json<EmbeddingSettingsResponse>, AppError> {
     let prev: EmbeddingSettings = load_setting(&state.db, KEY_EMBEDDING)?;
-    if body.settings.backend == "remote"
-        && body.api_key.is_none()
+    if body.api_key.is_none()
         && has_stored_secret(&state.db, SECRET_EMBEDDING_API_KEY)?
         && endpoint_changed(&prev.remote_base_url, &body.settings.remote_base_url)
     {
         return Err(AppError::BadRequest(
             "Embedding remote base URL changed; please re-enter or clear the API key.".into(),
         ));
+    }
+    if body.settings.backend == "remote" && !body.settings.remote_base_url.trim().is_empty() {
+        let allow_private = state.current_config().access.allow_private_urls;
+        validate_outbound_url(&body.settings.remote_base_url, allow_private)?;
     }
 
     save_setting(&state.db, KEY_EMBEDDING, &body.settings)?;
@@ -236,6 +241,19 @@ async fn put_access(
     State(state): State<AppState>,
     Json(mut body): Json<AccessSettings>,
 ) -> Result<Json<AccessSettingsResponse>, AppError> {
+    for entry in &body.trusted_proxies {
+        if !entry.trim().is_empty() && parse_ip_or_cidr(entry).is_none() {
+            return Err(AppError::BadRequest(format!(
+                "Invalid trusted proxy IP/CIDR entry: '{entry}'"
+            )));
+        }
+    }
+    body.trusted_proxies = body
+        .trusted_proxies
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
     body.session_ttl_days = body.session_ttl_days.clamp(1, 365);
     body.rate_limit_per_min = body.rate_limit_per_min.max(1);
     save_setting(&state.db, KEY_ACCESS, &body)?;
@@ -340,13 +358,12 @@ async fn update_source(
     Path(id): Path<String>,
     Json(body): Json<SourcePayload>,
 ) -> Result<Json<SourceRecord>, AppError> {
-    let existing = get_source_with_secret(&state.db, &state.secrets, &id)?
+    let existing = get_source_meta(&state.db, &id)?
         .ok_or_else(|| AppError::NotFound(format!("source {id}")))?;
 
-    if existing.meta.has_api_key
+    if existing.has_api_key
         && body.api_key.is_none()
-        && (existing.meta.kind != body.kind
-            || endpoint_changed(&existing.meta.location, &body.location))
+        && (existing.kind != body.kind || endpoint_changed(&existing.location, &body.location))
     {
         return Err(AppError::BadRequest(
             "Source URL or type changed; please re-enter or clear the API key.".into(),
@@ -373,7 +390,7 @@ async fn update_source(
     )?;
 
     if !rec.enabled {
-        let _ = purge_source_index(&state.db, &id);
+        purge_source_index(&state.db, &id)?;
     } else {
         state.refresh.spawn_refresh(state.clone());
     }
@@ -385,9 +402,7 @@ async fn remove_source(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, AppError> {
-    // Remove chunks_vec & chunks_fts rows first before cascading delete on `sources`.
-    let _ = purge_source_index(&state.db, &id);
-    if delete_source(&state.db, &id)? {
+    if delete_source_atomic(&state.db, &id)? {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(AppError::NotFound(format!("source {id}")))
@@ -408,12 +423,15 @@ async fn test_source(
 ) -> Result<Json<SourceTestResponse>, AppError> {
     let source = get_source_with_secret(&state.db, &state.secrets, &id)?
         .ok_or_else(|| AppError::NotFound(format!("source {id}")))?;
-    let http = state.http_client();
     let allow_private = state.current_config().access.allow_private_urls;
     let quartz_root = allowed_quartz_root(&state.data_dir);
     let (docs, excluded) = match source.meta.kind {
-        SourceKind::Ghost => sources::ghost::fetch_ghost(&http, &source, allow_private).await?,
+        SourceKind::Ghost => {
+            let http = state.ghost_client_for(allow_private);
+            sources::ghost::fetch_ghost(&http, &source, allow_private).await?
+        }
         SourceKind::Quartz => {
+            let http = state.http_client_for(allow_private);
             sources::quartz::fetch_quartz(&http, &source, &quartz_root, allow_private).await?
         }
     };
@@ -485,12 +503,21 @@ async fn create_model(
             "display_name and model_id are required".into(),
         ));
     }
+    if body.provider == LlmProvider::Anthropic && body.supports_reasoning_effort {
+        return Err(AppError::BadRequest(
+            "reasoning_effort is only supported for OpenAI-compatible reasoning models".into(),
+        ));
+    }
+    if !body.base_url.trim().is_empty() {
+        let allow_private = state.current_config().access.allow_private_urls;
+        validate_outbound_url(&body.base_url, allow_private)?;
+    }
     let id = body
         .id
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| slugify(&body.display_name));
 
-    if get_model_with_secret(&state.db, &state.secrets, &id)?.is_some() {
+    if get_model_meta(&state.db, &id)?.is_some() {
         return Err(AppError::Conflict(format!(
             "A model with id '{id}' already exists. Choose a different display name or edit the existing entry."
         )));
@@ -523,13 +550,22 @@ async fn update_model(
     Path(id): Path<String>,
     Json(body): Json<ModelPayload>,
 ) -> Result<Json<ModelRecord>, AppError> {
-    let existing = get_model_with_secret(&state.db, &state.secrets, &id)?
-        .ok_or_else(|| AppError::NotFound(format!("model {id}")))?;
+    if body.provider == LlmProvider::Anthropic && body.supports_reasoning_effort {
+        return Err(AppError::BadRequest(
+            "reasoning_effort is only supported for OpenAI-compatible reasoning models".into(),
+        ));
+    }
+    if !body.base_url.trim().is_empty() {
+        let allow_private = state.current_config().access.allow_private_urls;
+        validate_outbound_url(&body.base_url, allow_private)?;
+    }
+    let existing =
+        get_model_meta(&state.db, &id)?.ok_or_else(|| AppError::NotFound(format!("model {id}")))?;
 
-    if existing.meta.has_api_key
+    if existing.has_api_key
         && body.api_key.is_none()
-        && (existing.meta.provider != body.provider
-            || endpoint_changed(&existing.meta.base_url, &body.base_url))
+        && (existing.provider != body.provider
+            || endpoint_changed(&existing.base_url, &body.base_url))
     {
         return Err(AppError::BadRequest(
             "Model provider or base URL changed; please re-enter or clear the API key.".into(),
@@ -622,12 +658,17 @@ async fn index_stats(
     let db_size_bytes = std::fs::metadata(state.data_dir.join("ectovox.db"))
         .map(|m| m.len())
         .unwrap_or(0);
-    let last_sync_at: Option<String> = state.db.with_conn(|conn| {
+    let last_sync_at: Option<String> = state.db.with_read_conn(|conn| {
         conn.query_row("SELECT max(last_sync_at) FROM sources", [], |r| r.get(0))
             .map_err(|e| AppError::Internal(e.to_string()))
     })?;
     let tokens_today = crate::llm::budget::tokens_used_today(&state.db).unwrap_or(0);
-    let meta: IndexMeta = load_setting(&state.db, KEY_INDEX_META).unwrap_or_default();
+    let last_rebuild_error = load_setting::<String>(&state.db, KEY_INDEX_ERROR)
+        .ok()
+        .filter(|s| !s.is_empty());
+    let last_classifier_error = load_setting::<String>(&state.db, KEY_CLASSIFIER_ERROR)
+        .ok()
+        .filter(|s| !s.is_empty());
 
     Ok(Json(IndexStatsApiResponse {
         ready: stats.ready,
@@ -638,8 +679,8 @@ async fn index_stats(
         db_size_bytes,
         last_sync_at,
         tokens_today,
-        last_rebuild_error: meta.last_rebuild_error,
-        last_classifier_error: meta.last_classifier_error,
+        last_rebuild_error,
+        last_classifier_error,
     }))
 }
 

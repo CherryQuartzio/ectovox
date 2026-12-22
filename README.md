@@ -38,3 +38,8 @@ npm --prefix web run typecheck && npm --prefix web run build
 - `GET /chat/models` — `{ default, models: ["<id>"], model_details: [{ id, display_name, context_limit }] }`
 - `POST /chat` — SSE streaming chat endpoint (`delta`, `rate_limit`, `done`, `error`)
 - `POST /admin/refresh` — webhook-triggered re-index (`X-Refresh-Secret` header or `?secret=`)
+
+## Reverse Proxy & TLS Notes
+
+- Ectovox marks session cookies `Secure` by default (`ECTOVOX_COOKIE_SECURE=false` only for plain-HTTP LAN testing).
+- When running behind nginx, Caddy, or Traefik, add the proxy IP or CIDR (e.g. `172.17.0.0/16`) under **Limits & Access → Trusted reverse proxy IPs**. Ectovox walks `X-Forwarded-For` from right to left and ignores spoofed client-supplied headers from untrusted peers.

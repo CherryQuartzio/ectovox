@@ -114,7 +114,7 @@ pub fn update_admin_password(
         ));
     }
     if !verify_admin_password(db, current_password)? {
-        return Err(AppError::Unauthorized);
+        return Err(AppError::BadRequest("Current password is incorrect".into()));
     }
     let hash = hash_password(new_password)?;
     let now = Utc::now().to_rfc3339();

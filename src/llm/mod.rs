@@ -102,14 +102,17 @@ pub fn build_completion_request(
         req = req.messages(prior);
     }
 
-    if let Some(t) = temperature {
+    let is_reasoning_active =
+        supports_reasoning_effort && enable_reasoning && !reasoning_effort.trim().is_empty();
+    // Some OpenAI reasoning models reject `temperature` when `reasoning_effort` is enabled.
+    if !is_reasoning_active && let Some(t) = temperature {
         req.temperature = Some(t);
     }
     if let Some(m) = max_tokens {
         req.max_tokens = Some(m);
     }
 
-    if supports_reasoning_effort && enable_reasoning && !reasoning_effort.trim().is_empty() {
+    if is_reasoning_active {
         req.additional_params = Some(serde_json::json!({
             "reasoning_effort": reasoning_effort.trim()
         }));

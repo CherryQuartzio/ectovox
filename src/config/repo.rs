@@ -15,20 +15,21 @@ pub const KEY_INDEX: &str = "index";
 pub const KEY_EMBEDDING: &str = "embedding";
 pub const KEY_ACCESS: &str = "access";
 pub const KEY_INDEX_META: &str = "index_meta";
+pub const KEY_INDEX_ERROR: &str = "index_last_error";
+pub const KEY_CLASSIFIER_ERROR: &str = "classifier_last_error";
 
 pub const SECRET_EMBEDDING_HF_TOKEN: &str = "embedding_hf_token";
 pub const SECRET_EMBEDDING_API_KEY: &str = "embedding_api_key";
 pub const SECRET_WEBHOOK_REFRESH: &str = "webhook_refresh_secret";
 
 /// Persisted metadata about the currently committed vector index.
+/// Written strictly inside the index-swap SQLite transaction so it never drifts from `chunks_vec`.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct IndexMeta {
     pub embedding_fingerprint: String,
     pub dim: usize,
     pub last_rebuild_at: Option<String>,
-    pub last_rebuild_error: Option<String>,
-    pub last_classifier_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -364,15 +365,6 @@ pub fn upsert_source(
         .ok_or_else(|| AppError::Internal("source vanished after upsert".into()))
 }
 
-pub fn delete_source(db: &Database, id: &str) -> Result<bool, AppError> {
-    db.with_conn(|conn| {
-        let changed = conn
-            .execute("DELETE FROM sources WHERE id = ?1", params![id])
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        Ok(changed > 0)
-    })
-}
-
 pub fn list_models(db: &Database) -> Result<Vec<ModelRecord>, AppError> {
     db.with_conn(|conn| {
         let mut stmt = conn
@@ -539,6 +531,77 @@ pub fn upsert_model(
     get_model_with_secret(db, secrets, &input.id)?
         .map(|m| m.meta)
         .ok_or_else(|| AppError::Internal("model vanished after upsert".into()))
+}
+
+/// Fetch source metadata without decrypting its API key (allows replacing keys after key rotation).
+pub fn get_source_meta(db: &Database, id: &str) -> Result<Option<SourceRecord>, AppError> {
+    db.with_read_conn(|conn| {
+        conn.query_row(
+            "SELECT id, name, kind, enabled, location, fetch_mode, api_key_enc,
+                    tag_mode, tags_json, skip_index_pages, ignore_encrypted,
+                    last_sync_at, last_indexed_count, last_excluded_count, last_error,
+                    public_base_url
+             FROM sources WHERE id = ?1",
+            params![id],
+            |r| {
+                let tags_json: String = r.get(8)?;
+                let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+                let api_key_enc: String = r.get(6)?;
+                Ok(SourceRecord {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    kind: SourceKind::from_db(&r.get::<_, String>(2)?),
+                    enabled: r.get::<_, i64>(3)? != 0,
+                    location: r.get(4)?,
+                    public_base_url: r.get(15)?,
+                    fetch_mode: r.get(5)?,
+                    has_api_key: !api_key_enc.is_empty(),
+                    tag_mode: TagFilterMode::from_db(&r.get::<_, String>(7)?),
+                    tags,
+                    skip_index_pages: r.get::<_, i64>(9)? != 0,
+                    ignore_encrypted: r.get::<_, i64>(10)? != 0,
+                    last_sync_at: r.get(11)?,
+                    last_indexed_count: r.get::<_, i64>(12)? as usize,
+                    last_excluded_count: r.get::<_, i64>(13)? as usize,
+                    last_error: r.get(14)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| AppError::Internal(e.to_string()))
+    })
+}
+
+/// Fetch model metadata without decrypting its API key (allows replacing keys after key rotation).
+pub fn get_model_meta(db: &Database, id: &str) -> Result<Option<ModelRecord>, AppError> {
+    db.with_read_conn(|conn| {
+        conn.query_row(
+            "SELECT id, display_name, model_id, provider, base_url, api_key_enc,
+                    context_limit, reasoning_effort, enabled, is_default, sort_order,
+                    supports_reasoning_effort
+             FROM models WHERE id = ?1",
+            params![id],
+            |r| {
+                let api_key_enc: String = r.get(5)?;
+                Ok(ModelRecord {
+                    id: r.get(0)?,
+                    display_name: r.get(1)?,
+                    model_id: r.get(2)?,
+                    provider: LlmProvider::from_db(&r.get::<_, String>(3)?),
+                    base_url: r.get(4)?,
+                    has_api_key: !api_key_enc.is_empty(),
+                    context_limit: r.get::<_, i64>(6)? as usize,
+                    reasoning_effort: r.get(7)?,
+                    supports_reasoning_effort: r.get::<_, i64>(11)? != 0,
+                    enabled: r.get::<_, i64>(8)? != 0,
+                    is_default: r.get::<_, i64>(9)? != 0,
+                    sort_order: r.get(10)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| AppError::Internal(e.to_string()))
+    })
 }
 
 /// Returns `true` if two base URLs point to different origins/hosts (used to prevent saved API keys

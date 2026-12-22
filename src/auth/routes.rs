@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use axum::{
     Json, Router,
@@ -84,31 +85,36 @@ async fn login(
         .map(|c| c.0.ip());
     let client_ip = resolve_client_ip(peer_ip, &headers, &cfg.access.trusted_proxies);
 
-    if let Err(retry_after) = state.login_limiter.check(client_ip, 5, 30) {
+    // Count only failed attempts with a short 15-minute cooldown (avoids 24h proxy lockouts).
+    if let Err(retry_after) = state.login_limiter.check_failures(client_ip, 5, 15) {
         return Ok((
             StatusCode::TOO_MANY_REQUESTS,
             [("Retry-After", retry_after.to_string())],
-            Json(json!({ "error": "Too many login attempts. Please wait and try again." })),
+            Json(json!({ "error": "Too many failed login attempts. Please wait and try again." })),
         )
             .into_response());
     }
 
-    // Run Argon2id off the async runtime and cap concurrency to prevent CPU exhaustion.
-    let _permit = state
-        .auth_semaphore
-        .acquire()
+    // Move owned permit inside spawn_blocking so client disconnect cannot free it mid-Argon2id.
+    let permit = Arc::clone(&state.auth_semaphore)
+        .acquire_owned()
         .await
         .map_err(|_| AppError::Internal("auth semaphore closed".into()))?;
     let db = state.db.clone();
     let candidate = body.password;
-    let valid = tokio::task::spawn_blocking(move || verify_admin_password(&db, &candidate))
-        .await
-        .map_err(|e| AppError::Internal(format!("password verify panicked: {e}")))??;
+    let valid = tokio::task::spawn_blocking(move || {
+        let _keep = permit;
+        verify_admin_password(&db, &candidate)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("password verify panicked: {e}")))??;
 
     if !valid {
+        state.login_limiter.record_failure(client_ip);
         return Err(AppError::Unauthorized);
     }
 
+    state.login_limiter.clear_failures(client_ip);
     let ttl_days = cfg.access.session_ttl_days.clamp(1, 365);
     let token = create_session(&state.db, ttl_days)?;
 
@@ -158,17 +164,19 @@ async fn change_password(
     jar: CookieJar,
     Json(body): Json<ChangePasswordRequest>,
 ) -> Result<(CookieJar, StatusCode), AppError> {
-    let _permit = state
-        .auth_semaphore
-        .acquire()
+    let permit = Arc::clone(&state.auth_semaphore)
+        .acquire_owned()
         .await
         .map_err(|_| AppError::Internal("auth semaphore closed".into()))?;
     let db = state.db.clone();
     let cur = body.current_password;
     let next = body.new_password;
-    tokio::task::spawn_blocking(move || update_admin_password(&db, &cur, &next))
-        .await
-        .map_err(|e| AppError::Internal(format!("password update panicked: {e}")))??;
+    tokio::task::spawn_blocking(move || {
+        let _keep = permit;
+        update_admin_password(&db, &cur, &next)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("password update panicked: {e}")))??;
 
     let removal = Cookie::build((SESSION_COOKIE_NAME, ""))
         .http_only(true)

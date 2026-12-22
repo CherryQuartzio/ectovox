@@ -8,9 +8,13 @@ use crate::error::AppError;
 
 /// Thread-safe handle to the single Ectovox SQLite database.
 /// Holds both configuration state and the hybrid vector + FTS5 index.
+///
+/// For file-backed databases, a dedicated read-only WAL connection is kept separate from the
+/// write connection so long index-swap transactions never stall `/health`, `/ready`, or chat reads.
 #[derive(Clone)]
 pub struct Database {
-    conn: Arc<Mutex<Connection>>,
+    write_conn: Arc<Mutex<Connection>>,
+    read_conn: Arc<Mutex<Connection>>,
 }
 
 impl Database {
@@ -24,11 +28,20 @@ impl Database {
             std::fs::create_dir_all(parent)
                 .map_err(|e| AppError::Internal(format!("failed to create db dir: {e}")))?;
         }
-        let conn = Connection::open(path)
+        let write_conn = Connection::open(path)
             .map_err(|e| AppError::Internal(format!("failed to open sqlite db: {e}")))?;
-        configure_and_migrate(&conn)?;
+        configure_and_migrate(&write_conn)?;
+
+        let read_conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| AppError::Internal(format!("failed to open sqlite read conn: {e}")))?;
+        let _ = read_conn.execute_batch("PRAGMA busy_timeout = 5000;");
+
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
+            write_conn: Arc::new(Mutex::new(write_conn)),
+            read_conn: Arc::new(Mutex::new(read_conn)),
         })
     }
 
@@ -39,27 +52,38 @@ impl Database {
         let conn = Connection::open_in_memory()
             .map_err(|e| AppError::Internal(format!("failed to open in-memory db: {e}")))?;
         configure_and_migrate(&conn)?;
+        let shared = Arc::new(Mutex::new(conn));
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
+            write_conn: Arc::clone(&shared),
+            read_conn: shared,
         })
     }
 
-    /// Run a closure with exclusive access to the SQLite connection.
+    /// Run a read-only closure on the dedicated WAL read connection (never blocks on write tx).
+    pub fn with_read_conn<T, F>(&self, f: F) -> Result<T, AppError>
+    where
+        F: FnOnce(&Connection) -> Result<T, AppError>,
+    {
+        let guard = self.read_conn.lock().unwrap_or_else(|e| e.into_inner());
+        f(&guard)
+    }
+
+    /// Run a closure with exclusive access to the SQLite write connection.
     /// Recovers gracefully from mutex poisoning so a single task panic never bricks the server.
     pub fn with_conn<T, F>(&self, f: F) -> Result<T, AppError>
     where
         F: FnOnce(&Connection) -> Result<T, AppError>,
     {
-        let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.write_conn.lock().unwrap_or_else(|e| e.into_inner());
         f(&guard)
     }
 
-    /// Run a closure with mutable access to the SQLite connection (for transactions).
+    /// Run a closure with mutable access to the SQLite write connection (for transactions).
     pub fn with_conn_mut<T, F>(&self, f: F) -> Result<T, AppError>
     where
         F: FnOnce(&mut Connection) -> Result<T, AppError>,
     {
-        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.write_conn.lock().unwrap_or_else(|e| e.into_inner());
         f(&mut guard)
     }
 }

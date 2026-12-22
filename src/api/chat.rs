@@ -29,7 +29,7 @@ use crate::llm::{
     guardrails::is_message_allowed,
     stream_text_deltas,
 };
-use crate::rag::{scheduler::ensure_embedder, store::search_hybrid};
+use crate::rag::{scheduler::try_get_ready_embedder, store::search_hybrid_checked};
 use crate::rate_limit::resolve_client_ip;
 use crate::state::AppState;
 
@@ -139,7 +139,8 @@ fn render_system_prompt(template: &str, site: &str, author: &str, context: &str)
     }
 }
 
-/// Trim oldest history turns so `system_prompt + history + reserved_output` stays within `context_limit`.
+/// Trim oldest history turns so `system_prompt + history + reserved_output` stays within
+/// `context_limit`, and ensure the resulting history starts with a `user` turn (required by Anthropic).
 fn trim_history_to_budget(
     history: Vec<(String, String)>,
     system_prompt: &str,
@@ -161,6 +162,9 @@ fn trim_history_to_budget(
         }
     }
     kept.reverse();
+    while kept.len() > 1 && kept.first().is_some_and(|(r, _)| r != "user") {
+        kept.remove(0);
+    }
     kept
 }
 
@@ -243,47 +247,52 @@ async fn chat(
 
     let latest = user_messages.last().cloned().unwrap_or_default();
 
-    // Retrieve context gracefully: skip vector search if the active embedder doesn't match the
-    // committed index fingerprint (avoids silently returning garbage while a rebuild is in flight).
-    let hits = match ensure_embedder(&state).await {
-        Ok((embedder, index_matches)) => {
-            let qvec = if index_matches {
-                match embedder.embed_query(&latest).await {
-                    Ok(v) => v,
-                    Err(err) => {
-                        tracing::warn!(error = %err, "query embedding failed; using FTS5 only");
-                        Vec::new()
-                    }
-                }
-            } else {
-                tracing::info!("embedding model changed and rebuild pending; using FTS5 only");
-                Vec::new()
-            };
-            search_hybrid(
-                &state.db,
-                &latest,
-                &qvec,
-                cfg.index.top_k,
-                cfg.index.hybrid_search || qvec.is_empty(),
-            )
-            .unwrap_or_default()
-        }
-        Err(err) => {
-            tracing::warn!(error = %err, "embedder unavailable; using FTS5 only");
-            search_hybrid(&state.db, &latest, &[], cfg.index.top_k, true).unwrap_or_default()
-        }
+    // Non-blocking embedder lookup: falls back to FTS5 while a cold model warms up in background.
+    let (qvec, expected_fp) = match try_get_ready_embedder(&state).await {
+        Some((embedder, fp)) => match embedder.embed_query(&latest).await {
+            Ok(v) => (v, Some(fp)),
+            Err(err) => {
+                tracing::warn!(error = %err, "query embedding failed; using FTS5 only");
+                (Vec::new(), None)
+            }
+        },
+        None => (Vec::new(), None),
     };
 
+    let db_search = state.db.clone();
+    let latest_for_search = latest.clone();
+    let top_k = cfg.index.top_k;
+    let use_fts = cfg.index.hybrid_search || qvec.is_empty();
+    let hits = tokio::task::spawn_blocking(move || {
+        search_hybrid_checked(
+            &db_search,
+            &latest_for_search,
+            &qvec,
+            expected_fp.as_deref(),
+            top_k,
+            use_fts,
+        )
+    })
+    .await
+    .ok()
+    .and_then(|r| r.ok())
+    .unwrap_or_default();
+
+    // Budget retrieved context to at most 40% of available input tokens so huge `top_k` values
+    // never blow out the model's context window.
+    let ctx_limit = model.meta.context_limit;
+    let max_context_tokens = ((ctx_limit.saturating_sub(1024).max(512)) as f64 * 0.4) as u64;
+    let mut ctx_used = 0u64;
     let mut citations = Vec::new();
     let mut context_parts = Vec::new();
     for (idx, hit) in hits.iter().enumerate() {
-        context_parts.push(format!(
-            "[{}] {} ({})\n{}",
-            idx + 1,
-            hit.title,
-            hit.url,
-            hit.text
-        ));
+        let block = format!("[{}] {} ({})\n{}", idx + 1, hit.title, hit.url, hit.text);
+        let block_tokens = estimate_tokens(&block) + 4;
+        if !context_parts.is_empty() && ctx_used + block_tokens > max_context_tokens {
+            break;
+        }
+        ctx_used += block_tokens;
+        context_parts.push(block);
         if !hit.url.is_empty() && !citations.iter().any(|c: &SourceCitation| c.url == hit.url) {
             citations.push(SourceCitation {
                 title: hit.title.clone(),
@@ -299,7 +308,6 @@ async fn chat(
         &context,
     );
 
-    let ctx_limit = model.meta.context_limit;
     let raw_history: Vec<(String, String)> = body
         .messages
         .into_iter()
