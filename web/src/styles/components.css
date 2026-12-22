@@ -354,8 +354,8 @@
 
   @media (hover: hover) {
     .pt-btn-danger-outline:not([disabled]):hover {
-      border-color: var(--ev-danger-solid);
-      color: var(--ev-danger-solid);
+      border-color: var(--ev-danger);
+      color: var(--ev-danger);
     }
   }
 
