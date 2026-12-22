@@ -45,7 +45,7 @@ async function save(): Promise<void> {
       body: JSON.stringify(form.value),
     });
     statusKind.value = 'info';
-    status.value = 'Saved indexing parameters.';
+    status.value = 'Saved indexing parameters. Click Rebuild Now to apply new chunk size or overlap to existing documents.';
   } catch (err) {
     statusKind.value = 'error';
     status.value = err instanceof Error ? err.message : 'Failed to save indexing parameters.';

@@ -418,6 +418,12 @@
     outline-offset: 2px;
   }
 
+  .pt-input::placeholder,
+  .pt-textarea::placeholder {
+    color: var(--ev-contrast-2);
+    opacity: 1;
+  }
+
   .pt-input:focus,
   .pt-input:focus-visible,
   .pt-textarea:focus,

@@ -7,6 +7,7 @@ import EvTagChips from '@/components/EvTagChips.vue';
 
 interface EditableSource extends SourceRecord {
   api_key_draft: string;
+  clear_api_key: boolean;
 }
 
 const FETCH_MODES = [
@@ -27,7 +28,7 @@ function notify(msg: string, kind: 'info' | 'error' = 'info'): void {
 async function load(): Promise<void> {
   try {
     const rows = await apiJson<SourceRecord[]>('/admin/api/sources');
-    sources.value = rows.map((r) => ({ ...r, api_key_draft: '' }));
+    sources.value = rows.map((r) => ({ ...r, api_key_draft: '', clear_api_key: false }));
     loaded.value = true;
   } catch (err) {
     loaded.value = false;
@@ -54,6 +55,7 @@ function addDraft(kind: SourceKind): void {
     last_excluded_count: 0,
     last_error: null,
     api_key_draft: '',
+    clear_api_key: false,
   });
 }
 
@@ -65,7 +67,7 @@ async function saveSource(src: EditableSource): Promise<void> {
     location: src.location,
     public_base_url: src.public_base_url,
     fetch_mode: src.fetch_mode,
-    api_key: src.api_key_draft !== '' ? src.api_key_draft : undefined,
+    api_key: src.clear_api_key ? '' : src.api_key_draft !== '' ? src.api_key_draft : undefined,
     tag_mode: src.tag_mode,
     tags: src.tags,
     skip_index_pages: src.skip_index_pages,
@@ -81,7 +83,7 @@ async function saveSource(src: EditableSource): Promise<void> {
           method: 'POST',
           body: JSON.stringify(payload),
         });
-    Object.assign(src, saved, { api_key_draft: '' });
+    Object.assign(src, saved, { api_key_draft: '', clear_api_key: false });
     notify(`Saved source "${saved.name}".`);
   } catch (err) {
     notify(err instanceof Error ? err.message : 'Failed to save source.', 'error');
@@ -150,8 +152,13 @@ onMounted(() => {
             <input :id="`src-url-${idx}`" v-model="src.location" class="pt-input font-mono-code" placeholder="https://example.com" />
           </div>
           <div>
-            <label class="pt-field-label" :for="`src-key-${idx}`">Content API Key {{ src.has_api_key ? '(saved)' : '' }}</label>
-            <input :id="`src-key-${idx}`" v-model="src.api_key_draft" type="password" class="pt-input font-mono-code" :placeholder="src.has_api_key ? 'Leave blank to keep' : 'Paste key'" />
+            <label class="pt-field-label" :for="`src-key-${idx}`">Content API Key {{ src.has_api_key && !src.clear_api_key ? '(saved)' : '' }}</label>
+            <div style="display: flex; gap: 0.4rem;">
+              <input :id="`src-key-${idx}`" v-model="src.api_key_draft" type="password" class="pt-input font-mono-code" :placeholder="src.clear_api_key ? 'Will be cleared on save' : src.has_api_key ? 'Leave blank to keep' : 'Paste key'" />
+              <button v-if="src.has_api_key" type="button" class="pt-btn pt-btn-xs" style="flex-shrink: 0;" @click="src.clear_api_key = !src.clear_api_key; src.api_key_draft = ''">
+                {{ src.clear_api_key ? 'Undo' : 'Clear' }}
+              </button>
+            </div>
           </div>
         </div>
 

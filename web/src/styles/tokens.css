@@ -39,7 +39,7 @@
   --ev-warn: #92400e;
   --ev-warn-border: #d97706;
   --ev-warn-bg: rgba(217, 119, 6, 0.12);
-  --ev-danger: #b91c1c;
+  --ev-danger: #991b1b;
   --ev-danger-solid: #dc2626;
   --ev-danger-bg: rgba(220, 38, 38, 0.12);
 
@@ -78,7 +78,7 @@
     --ev-warn: #fbbf24;
     --ev-warn-border: #f59e0b;
     --ev-warn-bg: rgba(251, 191, 36, 0.14);
-    --ev-danger: #f87171;
+    --ev-danger: #fca5a5;
     --ev-danger-bg: rgba(248, 113, 113, 0.14);
 
     --ev-shadow-popover-opacity: 0.55;
@@ -112,7 +112,7 @@
   --ev-warn: #fbbf24;
   --ev-warn-border: #f59e0b;
   --ev-warn-bg: rgba(251, 191, 36, 0.14);
-  --ev-danger: #f87171;
+  --ev-danger: #fca5a5;
   --ev-danger-bg: rgba(248, 113, 113, 0.14);
 
   --ev-shadow-popover-opacity: 0.55;

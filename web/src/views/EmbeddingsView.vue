@@ -28,9 +28,24 @@ const form = ref<EmbeddingSettings>({
 });
 const loaded = ref(false);
 const hfToken = ref('');
+const clearHfToken = ref(false);
 const apiKey = ref('');
+const clearApiKey = ref(false);
 const status = ref('');
 const statusKind = ref<'info' | 'error'>('info');
+
+const BACKENDS: Array<'preset' | 'hf_onnx' | 'remote'> = ['preset', 'hf_onnx', 'remote'];
+
+function onBackendKeydown(e: KeyboardEvent): void {
+  if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) return;
+  e.preventDefault();
+  const idx = BACKENDS.indexOf(form.value.backend);
+  const delta = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : -1;
+  const next = BACKENDS[(idx + delta + BACKENDS.length) % BACKENDS.length];
+  selectBackend(next);
+  const group = e.currentTarget as HTMLElement | null;
+  group?.querySelector<HTMLElement>(`[data-backend="${next}"]`)?.focus();
+}
 
 function notify(msg: string, kind: 'info' | 'error' = 'info'): void {
   status.value = msg;
@@ -58,8 +73,8 @@ async function save(): Promise<void> {
   if (!loaded.value) return;
   const payload = {
     ...form.value,
-    hf_token: hfToken.value !== '' ? hfToken.value : undefined,
-    api_key: apiKey.value !== '' ? apiKey.value : undefined,
+    hf_token: clearHfToken.value ? '' : hfToken.value !== '' ? hfToken.value : undefined,
+    api_key: clearApiKey.value ? '' : apiKey.value !== '' ? apiKey.value : undefined,
   };
   try {
     form.value = await apiJson<EmbeddingSettings>('/admin/api/settings/embedding', {
@@ -67,7 +82,9 @@ async function save(): Promise<void> {
       body: JSON.stringify(payload),
     });
     hfToken.value = '';
+    clearHfToken.value = false;
     apiKey.value = '';
+    clearApiKey.value = false;
     notify('Saved embedding settings and queued a background index rebuild.');
   } catch (err) {
     notify(err instanceof Error ? err.message : 'Failed to save embedding settings.', 'error');
@@ -92,10 +109,10 @@ onMounted(() => {
     <div class="pt-card">
       <div>
         <span class="pt-field-label">Embedding backend</span>
-        <div class="pt-tablist" role="radiogroup" aria-label="Embedding backend">
-          <button type="button" role="radio" :aria-checked="form.backend === 'preset'" class="pt-tab-btn" :class="{ 'is-active': form.backend === 'preset' }" @click="selectBackend('preset')">Preset (fastembed)</button>
-          <button type="button" role="radio" :aria-checked="form.backend === 'hf_onnx'" class="pt-tab-btn" :class="{ 'is-active': form.backend === 'hf_onnx' }" @click="selectBackend('hf_onnx')">Hugging Face ONNX</button>
-          <button type="button" role="radio" :aria-checked="form.backend === 'remote'" class="pt-tab-btn" :class="{ 'is-active': form.backend === 'remote' }" @click="selectBackend('remote')">External API</button>
+        <div class="pt-tablist" role="radiogroup" aria-label="Embedding backend" @keydown="onBackendKeydown">
+          <button type="button" data-backend="preset" role="radio" :tabindex="form.backend === 'preset' ? 0 : -1" :aria-checked="form.backend === 'preset'" class="pt-tab-btn" :class="{ 'is-active': form.backend === 'preset' }" @click="selectBackend('preset')">Preset (fastembed)</button>
+          <button type="button" data-backend="hf_onnx" role="radio" :tabindex="form.backend === 'hf_onnx' ? 0 : -1" :aria-checked="form.backend === 'hf_onnx'" class="pt-tab-btn" :class="{ 'is-active': form.backend === 'hf_onnx' }" @click="selectBackend('hf_onnx')">Hugging Face ONNX</button>
+          <button type="button" data-backend="remote" role="radio" :tabindex="form.backend === 'remote' ? 0 : -1" :aria-checked="form.backend === 'remote'" class="pt-tab-btn" :class="{ 'is-active': form.backend === 'remote' }" @click="selectBackend('remote')">External API</button>
         </div>
       </div>
 
@@ -116,8 +133,13 @@ onMounted(() => {
           <input id="emb-hf-repo" v-model="form.model_id" class="pt-input font-mono-code" placeholder="onnx-community/embeddinggemma-2-ONNX" />
         </div>
         <div>
-          <label class="pt-field-label" for="emb-hf-token">HF Token {{ form.has_hf_token ? '(saved)' : '(optional)' }}</label>
-          <input id="emb-hf-token" v-model="hfToken" type="password" class="pt-input font-mono-code" :placeholder="form.has_hf_token ? 'Leave blank to keep' : 'hf_...'" />
+          <label class="pt-field-label" for="emb-hf-token">HF Token {{ form.has_hf_token && !clearHfToken ? '(saved)' : '(optional)' }}</label>
+          <div style="display: flex; gap: 0.4rem;">
+            <input id="emb-hf-token" v-model="hfToken" type="password" class="pt-input font-mono-code" :placeholder="clearHfToken ? 'Will be cleared on save' : form.has_hf_token ? 'Leave blank to keep' : 'hf_...'" />
+            <button v-if="form.has_hf_token" type="button" class="pt-btn pt-btn-xs" style="flex-shrink: 0;" @click="clearHfToken = !clearHfToken; hfToken = ''">
+              {{ clearHfToken ? 'Undo' : 'Clear' }}
+            </button>
+          </div>
         </div>
         <div>
           <label class="pt-field-label" for="emb-hf-file">ONNX file path inside repo</label>
@@ -139,8 +161,13 @@ onMounted(() => {
           <input id="emb-rem-model" v-model="form.model_id" class="pt-input font-mono-code" placeholder="nomic-embed-text" />
         </div>
         <div>
-          <label class="pt-field-label" for="emb-rem-key">API Key {{ form.has_api_key ? '(saved)' : '(optional)' }}</label>
-          <input id="emb-rem-key" v-model="apiKey" type="password" class="pt-input font-mono-code" :placeholder="form.has_api_key ? 'Leave blank to keep' : 'sk-...'" />
+          <label class="pt-field-label" for="emb-rem-key">API Key {{ form.has_api_key && !clearApiKey ? '(saved)' : '(optional)' }}</label>
+          <div style="display: flex; gap: 0.4rem;">
+            <input id="emb-rem-key" v-model="apiKey" type="password" class="pt-input font-mono-code" :placeholder="clearApiKey ? 'Will be cleared on save' : form.has_api_key ? 'Leave blank to keep' : 'sk-...'" />
+            <button v-if="form.has_api_key" type="button" class="pt-btn pt-btn-xs" style="flex-shrink: 0;" @click="clearApiKey = !clearApiKey; apiKey = ''">
+              {{ clearApiKey ? 'Undo' : 'Clear' }}
+            </button>
+          </div>
         </div>
       </div>
 

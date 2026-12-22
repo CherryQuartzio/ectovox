@@ -24,6 +24,7 @@ const editing = ref<{
   provider: LlmProvider;
   base_url: string;
   api_key: string;
+  clear_api_key: boolean;
   has_api_key: boolean;
   context_limit: number;
   reasoning_effort: string;
@@ -63,6 +64,7 @@ function startAdd(): void {
     provider: 'openai',
     base_url: 'https://api.groq.com/openai/v1',
     api_key: '',
+    clear_api_key: false,
     has_api_key: false,
     context_limit: 131072,
     reasoning_effort: '',
@@ -74,7 +76,7 @@ function startAdd(): void {
 }
 
 function startEdit(m: ModelRecord): void {
-  editing.value = { ...m, api_key: '' };
+  editing.value = { ...m, api_key: '', clear_api_key: false };
 }
 
 async function saveModel(): Promise<void> {
@@ -86,7 +88,7 @@ async function saveModel(): Promise<void> {
     model_id: e.model_id,
     provider: e.provider,
     base_url: e.base_url,
-    api_key: e.api_key !== '' ? e.api_key : undefined,
+    api_key: e.clear_api_key ? '' : e.api_key !== '' ? e.api_key : undefined,
     context_limit: e.context_limit,
     reasoning_effort: e.reasoning_effort,
     supports_reasoning_effort: e.supports_reasoning_effort,
@@ -168,8 +170,13 @@ onMounted(() => {
             <input id="mdl-url" v-model="editing.base_url" class="pt-input font-mono-code" placeholder="https://api.groq.com/openai/v1" />
           </div>
           <div>
-            <label class="pt-field-label" for="mdl-key">API Key {{ editing.has_api_key ? '(saved)' : '' }}</label>
-            <input id="mdl-key" v-model="editing.api_key" type="password" class="pt-input font-mono-code" :placeholder="editing.has_api_key ? 'Leave blank to keep' : 'Paste key'" />
+            <label class="pt-field-label" for="mdl-key">API Key {{ editing.has_api_key && !editing.clear_api_key ? '(saved)' : '' }}</label>
+            <div style="display: flex; gap: 0.4rem;">
+              <input id="mdl-key" v-model="editing.api_key" type="password" class="pt-input font-mono-code" :placeholder="editing.clear_api_key ? 'Will be cleared on save' : editing.has_api_key ? 'Leave blank to keep' : 'Paste key'" />
+              <button v-if="editing.has_api_key" type="button" class="pt-btn pt-btn-xs" style="flex-shrink: 0;" @click="editing.clear_api_key = !editing.clear_api_key; editing.api_key = ''">
+                {{ editing.clear_api_key ? 'Undo' : 'Clear' }}
+              </button>
+            </div>
           </div>
           <div>
             <label class="pt-field-label" for="mdl-ctx">Context Limit (tokens)</label>

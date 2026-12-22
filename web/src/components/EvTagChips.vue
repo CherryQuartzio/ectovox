@@ -16,6 +16,16 @@ const emit = defineEmits<{
 const draft = ref('');
 const inputId = `ev-tag-input-${useId()}`;
 
+function onModeKeydown(e: KeyboardEvent): void {
+  if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) return;
+  e.preventDefault();
+  const next: TagFilterMode = props.mode === 'exclude' ? 'include' : 'exclude';
+  emit('update:mode', next);
+  const group = e.currentTarget as HTMLElement | null;
+  const target = group?.querySelector<HTMLElement>(`[data-mode="${next}"]`);
+  target?.focus();
+}
+
 function addTag(): void {
   const val = draft.value.trim();
   if (!val) return;
@@ -37,12 +47,14 @@ function removeTag(tag: string): void {
   <div style="display: flex; flex-direction: column; gap: 0.65rem;">
     <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; flex-wrap: wrap;">
       <span class="pt-field-label" style="margin: 0;">Tag filter mode</span>
-      <div class="pt-tablist" role="radiogroup" aria-label="Tag filter mode">
+      <div class="pt-tablist" role="radiogroup" aria-label="Tag filter mode" @keydown="onModeKeydown">
         <button
           type="button"
+          data-mode="exclude"
           class="pt-tab-btn"
           :class="{ 'is-active': props.mode === 'exclude' }"
           role="radio"
+          :tabindex="props.mode === 'exclude' ? 0 : -1"
           :aria-checked="props.mode === 'exclude'"
           @click="emit('update:mode', 'exclude')"
         >
@@ -50,9 +62,11 @@ function removeTag(tag: string): void {
         </button>
         <button
           type="button"
+          data-mode="include"
           class="pt-tab-btn"
           :class="{ 'is-active': props.mode === 'include' }"
           role="radio"
+          :tabindex="props.mode === 'include' ? 0 : -1"
           :aria-checked="props.mode === 'include'"
           @click="emit('update:mode', 'include')"
         >

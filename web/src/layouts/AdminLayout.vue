@@ -114,7 +114,7 @@ function closeDrawer(restoreFocus = false): void {
 }
 
 function onGlobalKeydown(e: KeyboardEvent): void {
-  if (e.key === 'Escape' && drawerOpen.value && !appearanceOpen.value) {
+  if (!e.defaultPrevented && e.key === 'Escape' && drawerOpen.value && !appearanceOpen.value) {
     closeDrawer(true);
   }
 }
