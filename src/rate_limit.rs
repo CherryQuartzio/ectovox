@@ -49,21 +49,29 @@ fn parse_forwarded_ip(raw: &str) -> Option<IpAddr> {
 }
 
 fn ip_matches_cidr(ip: IpAddr, net: IpAddr, prefix: u8) -> bool {
-    let ip = normalize_ip(ip);
-    let net = normalize_ip(net);
-    match (ip, net) {
+    let ip_norm = normalize_ip(ip);
+    let net_was_mapped = matches!(net, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some());
+    let net_norm = normalize_ip(net);
+    match (ip_norm, net_norm) {
         (IpAddr::V4(a), IpAddr::V4(b)) => {
-            if prefix == 0 {
+            let eff_prefix = if net_was_mapped {
+                prefix.saturating_sub(96)
+            } else {
+                prefix
+            }
+            .min(32);
+            if eff_prefix == 0 {
                 return true;
             }
-            let mask = u32::MAX << (32 - prefix);
+            let mask = u32::MAX << (32 - eff_prefix);
             (u32::from(a) & mask) == (u32::from(b) & mask)
         }
         (IpAddr::V6(a), IpAddr::V6(b)) => {
-            if prefix == 0 {
+            let eff_prefix = prefix.min(128);
+            if eff_prefix == 0 {
                 return true;
             }
-            let mask = u128::MAX << (128 - prefix);
+            let mask = u128::MAX << (128 - eff_prefix);
             (u128::from(a) & mask) == (u128::from(b) & mask)
         }
         _ => false,
@@ -93,19 +101,23 @@ pub fn resolve_client_ip(
         return peer;
     }
 
+    let mut saw_xff = false;
     let mut raw_entries: Vec<&str> = Vec::new();
     for header_val in headers.get_all("x-forwarded-for") {
-        if let Ok(text) = header_val.to_str() {
-            for part in text.split(',') {
-                let t = part.trim();
-                if !t.is_empty() {
-                    raw_entries.push(t);
-                }
+        saw_xff = true;
+        // Reject non-ASCII/malformed X-Forwarded-For immediately instead of falling back to X-Real-IP.
+        let Ok(text) = header_val.to_str() else {
+            return peer;
+        };
+        for part in text.split(',') {
+            let t = part.trim();
+            if !t.is_empty() {
+                raw_entries.push(t);
             }
         }
     }
 
-    if !raw_entries.is_empty() {
+    if saw_xff {
         for raw in raw_entries.into_iter().rev() {
             let Some(ip) = parse_forwarded_ip(raw) else {
                 // Stop immediately on malformed entries instead of falling through to attacker input.
@@ -291,5 +303,31 @@ mod tests {
         assert!(lim.check_failures(ip, 2, 10).is_err());
         lim.clear_failures(ip);
         assert!(lim.check_failures(ip, 2, 10).is_ok());
+    }
+
+    #[test]
+    fn non_ascii_xff_does_not_fall_through_to_x_real_ip() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"\xff, 203.0.113.9").unwrap(),
+        );
+        headers.insert("x-real-ip", HeaderValue::from_static("198.51.100.1"));
+        let peer = IpAddr::from([172, 17, 0, 2]);
+        assert_eq!(
+            resolve_client_ip(Some(peer), &headers, &["172.17.0.0/16".into()]),
+            peer
+        );
+    }
+
+    #[test]
+    fn ipv4_mapped_proxy_cidr_does_not_underflow() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.9"));
+        let peer = IpAddr::from([172, 17, 0, 2]);
+        assert_eq!(
+            resolve_client_ip(Some(peer), &headers, &["::ffff:172.17.0.2".into()]),
+            IpAddr::from([203, 0, 113, 9])
+        );
     }
 }

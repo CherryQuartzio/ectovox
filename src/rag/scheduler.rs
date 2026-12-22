@@ -213,7 +213,7 @@ pub async fn rebuild_index(state: &AppState) -> Result<IndexStats, AppError> {
     // Guard against dimension changes triggering a silent wipe when some sources failed.
     let new_dim = vectors.first().map(|v| v.len()).unwrap_or(0);
     let dim_changed = new_dim > 0 && stored_meta.dim > 0 && new_dim != stored_meta.dim;
-    if dim_changed && failed_count > 0 {
+    if dim_changed && failed_count > 0 && existing_chunks > 0 {
         return Err(AppError::BadRequest(format!(
             "embedding dimension changed ({} -> {new_dim}) but {failed_count} source(s) failed to sync; aborted to preserve existing index",
             stored_meta.dim
