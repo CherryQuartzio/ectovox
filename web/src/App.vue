@@ -1,10 +1,42 @@
+<script setup lang="ts">
+import { onMounted, ref } from 'vue';
+import { apiJson } from '@/lib/api';
+import AdminLayout from '@/layouts/AdminLayout.vue';
+import LoginView from '@/views/LoginView.vue';
+
+const checking = ref(true);
+const authenticated = ref(false);
+
+async function checkSession(): Promise<void> {
+  checking.value = true;
+  try {
+    const res = await apiJson<{ authenticated: boolean }>('/admin/api/me');
+    authenticated.value = Boolean(res.authenticated);
+  } catch {
+    authenticated.value = false;
+  } finally {
+    checking.value = false;
+  }
+}
+
+async function signOut(): Promise<void> {
+  try {
+    await apiJson<void>('/admin/api/logout', { method: 'POST' });
+  } catch {
+    // ignore logout errors
+  }
+  authenticated.value = false;
+}
+
+onMounted(() => {
+  void checkSession();
+});
+</script>
+
 <template>
-  <main style="padding: 2rem; max-width: 680px; margin: 0 auto;">
-    <h1 style="margin: 0 0 0.5rem; font-size: var(--ev-h1-size); font-weight: 700;">
-      Ectovox Settings
-    </h1>
-    <p style="margin: 0; color: var(--ev-contrast-2);">
-      Admin console scaffold ready.
-    </p>
-  </main>
+  <div v-if="checking" style="min-height: 100vh; display: flex; align-items: center; justify-content: center; color: var(--ev-contrast-2);">
+    Loading…
+  </div>
+  <LoginView v-else-if="!authenticated" @signed-in="authenticated = true" />
+  <AdminLayout v-else @sign-out="signOut" />
 </template>
