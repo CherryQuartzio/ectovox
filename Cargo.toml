@@ -20,6 +20,10 @@ mime_guess = "2"
 aes-gcm = "0.11"
 base64 = "0.23"
 rand = "0.10"
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
+sqlite-vec = "0.1.9"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
